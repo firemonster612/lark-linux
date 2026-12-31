@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+
+export PATH="$HOME/.cargo/bin:$PATH"
+repo=https://github.com/firemonster612/lark-linux.git
+current=$(cat "$HOME/.local/lib/lark/revision")
+latest=$(git ls-remote --exit-code "$repo" refs/heads/stable)
+latest=${latest%%[[:space:]]*}
+[ "$latest" != "$current" ] || exit 0
+
+# Keep builds off /tmp (often a small tmpfs) and away from the user's checkout.
+cache=${XDG_CACHE_HOME:-"$HOME/.cache"}
+mkdir -p "$cache"
+work=$(mktemp -d "$cache/lark-update.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+git clone --quiet --single-branch --branch stable "$repo" "$work"
+cd "$work"
+test "$(git rev-parse HEAD)" = "$latest"
+git merge-base --is-ancestor "$current" HEAD || {
+    echo 'Refusing a Lark update that does not descend from the installed revision' >&2
+    exit 1
+}
+make install-managed
+if [ "${SYSTEMD_EXEC_PID:-}" = "$$" ]; then
+    systemctl --user daemon-reload
+fi

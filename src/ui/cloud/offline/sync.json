@@ -1,0 +1,6 @@
+{
+  "check": "src/ui/cloud/offline/properties.rs",
+  "covered": {
+    "src/ui/cloud/offline/staging.rs": "83cb8abe736128e6ab90a09f8699cbbd159a6014c7e1de66a10d1910cd03ca89"
+  }
+}

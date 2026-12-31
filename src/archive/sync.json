@@ -1,0 +1,8 @@
+{
+  "check": "src/archive/properties.rs",
+  "covered": {
+    "src/archive.rs": "305446beaaca5a1640b0e3f15db3c4cf4b6393a6fda4ac06448e4b84ba3e86ef",
+    "src/archive/tarball.rs": "f2145c2a5c0e9d2816de6a11f4fe9bea7af429c84b253f9a7f8d0b8852129bf1",
+    "src/archive/zipfile.rs": "7fa4cc62cc4606d440317741fb37a6c7632e4c597e3439f0c7f37f5727756ca8"
+  }
+}

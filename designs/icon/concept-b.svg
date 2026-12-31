@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="paper" x2="0" y2="1">
+      <stop stop-color="#73f4d8" offset="0"/>
+      <stop stop-color="#38ddbf" offset="1"/>
+    </linearGradient>
+    <linearGradient id="breast" x2="0" y2="1">
+      <stop stop-color="#10b3aa" offset="0"/>
+      <stop stop-color="#067884" offset="1"/>
+    </linearGradient>
+  </defs>
+  <path fill="#0c8b93" d="M87 128l63-89 12 81-25 55Z"/>
+  <path fill="#0aa795" d="M16 228l56-88 84 32Z"/>
+  <path fill="url(#breast)" d="M16 192l112-64 44-44h26l22 24-37 63-59 35Z"/>
+  <path fill="url(#paper)" d="M40 128V68l44-44h28l30 118-18 64Z"/>
+  <path fill="#e1fff6" d="M55 86h55v9H55Zm0 18h39v9H55Z"/>
+  <path fill="#1bb29f" d="M40 128l102 14-18 64Z"/>
+  <path fill="#04837f" d="M40 68h44V24Z"/>
+  <path fill="#ffb331" d="M198 84l42 19-20 5Z"/>
+  <circle cx="187" cy="105" r="6" fill="#113644"/>
+</svg>

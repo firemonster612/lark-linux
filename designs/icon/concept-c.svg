@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="plumage" x2="0" y2="1">
+      <stop stop-color="#ff8760" offset="0"/>
+      <stop stop-color="#ef425d" offset="1"/>
+    </linearGradient>
+    <linearGradient id="wing" x2="0" y2="1">
+      <stop stop-color="#6850a6" offset="0"/>
+      <stop stop-color="#412f79" offset="1"/>
+    </linearGradient>
+  </defs>
+  <path fill="#ffb333" d="M16 98l42-31v36Z"/>
+  <path fill="#c73555" d="M124 170l116-78-21 73-64 39Z"/>
+  <path fill="url(#plumage)" d="M46 89c0-32 26-55 59-55h12l32-12-14 23 25-2-19 18c16 24 11 63 42 79l57 15-72 60q-17 9-39 9c-48 0-83-37-83-85Z"/>
+  <circle cx="83" cy="78" r="11" fill="#342642"/>
+  <path fill="#39295c" d="M83 115a11 11 0 0 1 11-11h31l17 16h47a11 11 0 0 1 11 11v13l-58 32-59-32Z"/>
+  <rect x="94" y="130" width="95" height="28" rx="5" fill="#fff6e3"/>
+  <path fill="url(#wing)" d="M83 142h117c0 37-24 61-59 61-32 0-58-25-58-61Z"/>
+</svg>

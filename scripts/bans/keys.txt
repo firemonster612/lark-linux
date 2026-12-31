@@ -1,0 +1,2 @@
+# Where cx.bind_keys may appear.
+src/ui/keymap.rs  # owns every binding; the photo label guards join its table

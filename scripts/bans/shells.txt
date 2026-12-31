@@ -1,0 +1,1 @@
+# Where a shell or `-c` may appear in product code. None do.

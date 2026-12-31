@@ -1,0 +1,9 @@
+{
+  "check": "src/ops/history/properties.rs",
+  "covered": {
+    "src/ops/history.rs": "2def5564020ce77c6c25d773fb83e3c3cf6456a6238bcd30a7c67d91850575f6",
+    "src/ops/placed.rs": "4fb99c4b0469cdb21e43a410c8a5d97e44512b2f1fed911daad0830bd48bfc2e",
+    "src/ops/transfer.rs": "bd9eab531449daa2d6020a4f15ba27df17e91d1738e41be7900f9eb0fe353074",
+    "src/ops/trash.rs": "4c1f214410d87437315147fc989401aac576267a8dd060dde58f22eb9ad12d9d"
+  }
+}

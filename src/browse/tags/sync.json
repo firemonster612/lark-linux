@@ -1,0 +1,7 @@
+{
+  "check": "src/browse/tags/properties.rs",
+  "covered": {
+    "src/browse/settings/tag_state.rs": "52db0e20d8f43183e3acc4b3365f6c96215215530b147f6d3e9c378ee44e49e9",
+    "src/browse/tags.rs": "d13097cf50958355eae19dec022bcdc863f841e6050c0f3d666107e379480005"
+  }
+}

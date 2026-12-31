@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Lark
+GenericName=File Manager
+Comment=Browse and manage files
+Exec=lark %f
+Icon=lark
+Terminal=false
+Categories=System;FileTools;FileManager;
+Keywords=files;folders;browser;explorer;
