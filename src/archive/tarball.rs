@@ -4,10 +4,12 @@
 
 use std::cell::Cell;
 use std::fs::File;
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::time::{Duration, SystemTime};
 
-use tar::{Archive, Builder, EntryType, GnuExtSparseHeader, Header, HeaderMode, PaxExtensions};
+use tar::{
+    Archive, Builder, Entries, EntryType, GnuExtSparseHeader, Header, HeaderMode, PaxExtensions,
+};
 
 use super::compress::{exact, Source};
 use super::{
@@ -119,6 +121,27 @@ impl<R: Read> Read for BoundedHeaders<R> {
     }
 }
 
+impl Seek for BoundedHeaders<Limited<'_, BufReader<File>>> {
+    /// Only skips ahead within an entry, as `tar` does to reach the next one.
+    /// Returns the position among the bytes handed out.
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let SeekFrom::Current(ahead @ 0..) = to else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        let ahead = ahead as u64;
+        let unread = self.ready.get_ref().len() as u64 - self.ready.position();
+        let held = ahead.min(unread);
+        let skipped = ahead - held;
+        self.remaining = self
+            .remaining
+            .checked_sub(skipped)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        self.ready.set_position(self.ready.position() + held);
+        self.inner.skip(skipped)?;
+        Ok(self.inner.bytes.get() - (unread - held))
+    }
+}
+
 fn extension_too_large() -> io::Error {
     io::Error::new(
         io::ErrorKind::FileTooLarge,
@@ -151,7 +174,7 @@ fn kind(entry_type: EntryType) -> Option<Kind> {
 fn bounded<'a, R: Read>(
     reader: R,
     bytes: &'a Cell<u64>,
-    progress: Option<&'a Progress>,
+    progress: &'a Progress,
 ) -> Archive<BoundedHeaders<Limited<'a, R>>> {
     Archive::new(BoundedHeaders::new(Limited {
         inner: reader,
@@ -161,12 +184,23 @@ fn bounded<'a, R: Read>(
     }))
 }
 
-pub(super) fn list(reader: impl Read) -> Result<Vec<Item>, Error> {
+pub(super) fn list(reader: impl Read, progress: &Progress) -> Result<Vec<Item>, Error> {
     let bytes = Cell::new(0);
-    let mut archive = bounded(reader, &bytes, None);
+    let mut archive = bounded(reader, &bytes, progress);
+    items(archive.entries().map_err(Error::reading)?)
+}
+
+/// Lists an uncompressed tar without reading the files in it.
+pub(super) fn list_plain(file: BufReader<File>, progress: &Progress) -> Result<Vec<Item>, Error> {
+    let bytes = Cell::new(0);
+    let mut archive = bounded(file, &bytes, progress);
+    items(archive.entries_with_seek().map_err(Error::reading)?)
+}
+
+fn items<R: Read>(entries: Entries<R>) -> Result<Vec<Item>, Error> {
     let mut items = Vec::new();
     let mut used = 0;
-    for entry in archive.entries().map_err(Error::reading)? {
+    for entry in entries {
         let entry = entry.map_err(Error::reading)?;
         let Some(kind) = kind(entry.header().entry_type()) else {
             continue;
@@ -183,7 +217,7 @@ pub(super) fn list(reader: impl Read) -> Result<Vec<Item>, Error> {
 
 pub(super) fn extract(reader: impl Read, out: &Output) -> Result<(), Error> {
     let bytes = Cell::new(0);
-    let mut archive = bounded(reader, &bytes, Some(out.progress));
+    let mut archive = bounded(reader, &bytes, out.progress);
     for (index, entry) in archive.entries().map_err(Error::reading)?.enumerate() {
         if index == MAX_ITEMS {
             return Err(Error::too_many_entries());

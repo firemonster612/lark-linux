@@ -11,12 +11,22 @@ use super::{invalid, trash::mount_points};
 pub struct FolderSize {
     pub bytes: u64,
     pub files: u64,
+    /// Entries that couldn't be read, so `bytes` and `files` miss them.
+    pub skipped: u64,
 }
 
 #[derive(Debug)]
 pub struct UsageRow {
     pub path: PathBuf,
     pub size: FolderSize,
+}
+
+impl FolderSize {
+    fn add(&mut self, other: Self) {
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.files = self.files.saturating_add(other.files);
+        self.skipped += other.skipped;
+    }
 }
 
 /// Returns every scanned directory, for watching the result for changes.
@@ -26,6 +36,8 @@ pub fn measure_folder(
 ) -> io::Result<(FolderSize, HashSet<PathBuf>)> {
     let (path, dev, mut mounts) = start(path)?;
     mounts.remove(&path);
+    // An entry that can't be read is skipped, but the folder itself must open.
+    fs::read_dir(&path)?;
     let mut directories = HashSet::new();
     let size = measure(path, dev, &mounts, cancel, |path| {
         directories.insert(path.to_owned());
@@ -45,12 +57,15 @@ pub fn usage_report(path: &Path, cancel: &AtomicBool) -> io::Result<UsageReport>
     let mut rows = Vec::new();
     let mut total = FolderSize::default();
     for child in fs::read_dir(path)? {
-        let path = child?.path();
+        let Ok(child) = child else {
+            total.skipped += 1;
+            continue;
+        };
+        let path = child.path();
         let size = measure(path.clone(), dev, &mounts, cancel, |dir| {
             directories.insert(dir.to_owned());
         })?;
-        total.bytes = total.bytes.saturating_add(size.bytes);
-        total.files = total.files.saturating_add(size.files);
+        total.add(size);
         rows.push(UsageRow { path, size });
     }
     rows.sort_unstable_by(|a, b| b.size.bytes.cmp(&a.size.bytes).then(a.path.cmp(&b.path)));
@@ -92,18 +107,34 @@ fn measure(
                 "Size calculation cancelled",
             ));
         }
-        let meta = fs::symlink_metadata(&path)?;
-        if mounts.contains(&path) || (meta.is_dir() && meta.dev() != dev) {
+        if mounts.contains(&path) {
             continue;
         }
-        if meta.is_dir() {
-            directory(&path);
-            for child in fs::read_dir(path)? {
-                pending.push(child?.path());
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            size.skipped += 1;
+            continue;
+        };
+        if !meta.is_dir() {
+            size.add(FolderSize {
+                bytes: meta.len(),
+                files: 1,
+                skipped: 0,
+            });
+            continue;
+        }
+        if meta.dev() != dev {
+            continue;
+        }
+        directory(&path);
+        let Ok(children) = fs::read_dir(path) else {
+            size.skipped += 1;
+            continue;
+        };
+        for child in children {
+            match child {
+                Ok(child) => pending.push(child.path()),
+                Err(_) => size.skipped += 1,
             }
-        } else {
-            size.files = size.files.saturating_add(1);
-            size.bytes = size.bytes.saturating_add(meta.len());
         }
     }
     Ok(size)
@@ -127,8 +158,36 @@ mod tests {
             measure_folder(&folder, &AtomicBool::new(false)).unwrap().0,
             FolderSize {
                 bytes: 14,
-                files: 3
+                files: 3,
+                skipped: 0,
             },
         );
+    }
+
+    #[test]
+    fn an_unreadable_folder_is_skipped_and_counted() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let locked = root.path().join("sub/locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(root.path().join("sub/file"), b"abc").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&locked).is_ok() {
+            return; // Root reads everything.
+        }
+        let cancel = AtomicBool::new(false);
+        let measured = measure_folder(root.path(), &cancel).map(|(size, _)| size);
+        let report = usage_report(root.path(), &cancel).map(|report| report.total);
+        let alone = measure_folder(&locked, &cancel).is_err();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let expected = FolderSize {
+            bytes: 3,
+            files: 1,
+            skipped: 1,
+        };
+        assert_eq!(measured.unwrap(), expected);
+        assert_eq!(report.unwrap(), expected);
+        assert!(alone, "nothing was measured");
     }
 }

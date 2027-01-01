@@ -55,10 +55,7 @@ impl Place {
 
     /// Where this is, starting at the previewed item's name.
     pub fn label(&self, root: &Path) -> String {
-        let name = root.file_name().map_or_else(
-            || root.display().to_string(),
-            |n| n.to_string_lossy().into(),
-        );
+        let name = format::file_name(root);
         let inner = match self {
             Place::Folder(dir) => dir.strip_prefix(root).unwrap_or(dir).display().to_string(),
             Place::Archive(folder) => folder.clone(),
@@ -177,13 +174,16 @@ pub fn load(
     place: &Place,
     items: Option<Items>,
     options: ListingOptions,
+    progress: &archive::Progress,
 ) -> Result<(Table, Option<Items>), String> {
     match place {
         Place::Folder(dir) => Ok((folder(dir, options)?, None)),
         Place::Archive(inside) => {
             let items = match items {
                 Some(items) => items,
-                None => archive::list(path).map_err(|e| e.to_string())?.into(),
+                None => archive::list(path, progress)
+                    .map_err(|e| e.to_string())?
+                    .into(),
             };
             Ok((archive_folder(&items, inside, options), Some(items)))
         }
@@ -349,7 +349,7 @@ fn table(path: &Path) -> Result<Table, String> {
                 .get(i)
                 .cloned()
                 .unwrap_or_else(|| format!("Column {}", i + 1)),
-            width: (chars as f32 * 7.5 + 28.).clamp(64., 320.),
+            width: (chars as f32 * 7.5 + 32.).clamp(96., 320.),
         })
         .collect();
     let rows = rows

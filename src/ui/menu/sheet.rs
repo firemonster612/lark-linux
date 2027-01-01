@@ -4,21 +4,30 @@
 use std::path::PathBuf;
 
 use gpui::{
-    deferred, div, prelude::*, px, rgb, rgba, Context, Corner, Div, Hsla, MouseDownEvent, Pixels,
-    Point, ScrollHandle, SharedString, Stateful, Window,
+    deferred, div, prelude::*, px, rgb, rgba, Context, Corner, Div, FontWeight, Hsla, MouseButton,
+    MouseDownEvent, ScrollHandle, SharedString, Stateful, Window,
 };
 
 use crate::assets;
 use crate::ui::surface;
 use crate::ui::theme::Theme;
-use crate::ui::widgets::tip;
+use crate::ui::widgets::controls::{segment, track, STRONG};
+use crate::ui::widgets::{text_width, tip};
 
 use super::keys::Step;
 use super::{
-    floating, place, Browser, Level, Look, MenuChoose, MenuClose, MenuDown, MenuEnd, MenuHome,
-    MenuLeft, MenuRight, MenuUp, Row, Stop, HEADING_H, ICON_GAP, ICON_SLOT, ITEM_H, MARGIN, MENU_W,
-    PAD, TAGS_H,
+    floating, place, Anchor, Browser, Level, Look, MenuChoose, MenuClose, MenuDown, MenuEnd,
+    MenuHome, MenuLeft, MenuRight, MenuUp, Row, Stop, CHOICE, GROUP_H, HEADING_H, ICON_GAP,
+    ICON_SLOT, ITEM_H, LIT, MARGIN, MENU_W, MIN_W, PAD, PRESSED, RADIUS, SORT_W, TILES_H,
 };
+
+const DISABLED: f32 = 0.5;
+/// Inside a row, before its icon and after its shortcut.
+const ROW_PAD: f32 = 10.;
+const LABEL: f32 = 13.5;
+const SMALL: f32 = 12.;
+/// The share of its size a sheet still grows by as it fades in.
+const GROWTH: f32 = 0.1;
 
 impl Browser {
     /// The open menu, or the one shrinking away after it closed.
@@ -39,11 +48,11 @@ impl Browser {
             };
             let menu = self.menu.as_mut()?;
             let p = menu.presence.tick(window, cx).unwrap_or(1.);
-            let (position, corner) = (menu.position, menu.corner);
+            let anchor = menu.anchor;
             let (focus, scroll) = (menu.focus.clone(), menu.scroll.clone());
             let list = self.menu_rows_view(&rows, highlight, Level::Main, &scroll, cx);
             let card = self
-                .menu_sheet(list, &rows, position, corner, p, window)
+                .menu_sheet(list, &rows, anchor, p, window)
                 .key_context("Menu")
                 .track_focus(&focus)
                 .occlude()
@@ -103,47 +112,44 @@ impl Browser {
             &ScrollHandle::new(),
             cx,
         );
-        let sheet = self.menu_sheet(list, &exit.rows, exit.position, exit.corner, p, window);
+        let sheet = self.menu_sheet(list, &exit.rows, exit.anchor, p, window);
         self.menu_exit = Some(exit);
         Some(deferred(sheet).with_priority(2))
     }
 
-    /// The paper sheet at progress `p` of its growth from the corner, with
-    /// the rows pinned to that corner inside it.
+    /// The paper sheet at progress `p` of its way in from the corner, with
+    /// the rows pinned to that corner inside it. With the anchor's `top`
+    /// set, what doesn't fit the window scrolls.
     pub(super) fn menu_sheet(
         &self,
         list: impl IntoElement,
         rows: &[Row],
-        position: Point<Pixels>,
-        corner: Corner,
+        anchor: Anchor,
         p: f32,
         window: &Window,
     ) -> Stateful<Div> {
         let t = &self.theme;
         let viewport = window.viewport_size();
+        let width = width(rows, window);
         let window = (f32::from(viewport.width), f32::from(viewport.height));
         let content: f32 = rows.iter().map(Row::height).sum::<f32>() + 2. * PAD;
         let height = content.min(window.1 - 2. * MARGIN);
-        // The folder menu has four sort choices beside its row label.
-        let width = if rows
-            .iter()
-            .any(|r| matches!(r,Row::Group(Some(_),choices) if choices.len()>3))
-        {
-            300.
-        } else {
-            MENU_W
-        };
-        let width = width.min(window.0 - 2. * MARGIN);
-        let ([left, top, right, bottom], grows_from) =
-            place(position, corner, (width, height), window);
-        // Each edge moves from the corner point to its place.
+        let ([left, mut top, right, mut bottom], grows_from) =
+            place(anchor.at, anchor.corner, (width, height), window);
+        if let Some(from) = anchor.top {
+            top = from.max(MARGIN);
+            bottom = (from + content).min(window.1 - MARGIN);
+        }
+        let height = bottom - top;
+        // Each edge moves to its place, away from the corner.
         let (ox, oy) = match grows_from {
             Corner::TopLeft => (left, top),
             Corner::TopRight => (right, top),
             Corner::BottomLeft => (left, bottom),
             Corner::BottomRight => (right, bottom),
         };
-        let lerp = |from: f32, to: f32| from + (to - from) * p;
+        let share = 1. - GROWTH * (1. - p);
+        let lerp = |from: f32, to: f32| from + (to - from) * share;
         let (l, r) = (lerp(ox, left), lerp(ox, right));
         let (tp, b) = (lerp(oy, top), lerp(oy, bottom));
         div()
@@ -155,11 +161,11 @@ impl Browser {
             .h(px(b - tp))
             .opacity(p)
             .overflow_hidden()
-            .rounded(px(6.))
+            .rounded(px(RADIUS))
             .bg(t.window_bg)
             .shadow(floating(t))
             .text_color(t.fg)
-            .text_size(px(13.5))
+            .text_size(px(LABEL))
             .child(
                 div()
                     .absolute()
@@ -194,7 +200,8 @@ impl Browser {
                     next += 1;
                     self.render_stop(stop, next - 1, highlight == Some(next - 1), level, cx)
                 }
-                Row::Group(label, stops) => {
+                Row::Group(icon, label, stops) => {
+                    let first = next;
                     let buttons: Vec<_> = stops
                         .iter()
                         .map(|stop| {
@@ -202,35 +209,31 @@ impl Browser {
                             self.render_stop(stop, next - 1, highlight == Some(next - 1), level, cx)
                         })
                         .collect();
-                    match label {
-                        None => div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .h(px(TAGS_H))
-                            .px(px(4.))
-                            .children(buttons)
-                            .into_any_element(),
-                        Some((icon, label)) => div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(1.))
-                            .h(px(ITEM_H))
-                            .pl(px(10.))
-                            .pr(px(2.))
-                            .child(icon_slot(Some(assets::icon(icon)), t).mr(px(ICON_GAP - 1.)))
-                            .child(div().flex_1().child(*label))
-                            .children(buttons)
-                            .into_any_element(),
-                    }
+                    // The dots carry no names, so the label names the one in use.
+                    let lit = highlight.and_then(|at| stops.get(at.checked_sub(first)?));
+                    let label = match lit.map(|stop| &stop.look) {
+                        Some(Look::Tag { tag, .. }) => tag.name(),
+                        _ => label,
+                    };
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(ICON_GAP))
+                        .h(px(GROUP_H))
+                        .pl(px(ROW_PAD))
+                        .pr(px(2.))
+                        .child(icon_slot(Some(assets::icon(icon)), t))
+                        .child(div().flex_1().min_w_0().truncate().child(label))
+                        .child(track(t).flex_none().children(buttons))
+                        .into_any_element()
                 }
                 Row::Tiles(tiles) => div()
                     .flex()
                     .flex_none()
-                    .items_center()
-                    .justify_around()
-                    .h(px(row.height()))
+                    .gap(px(2.))
+                    .h(px(TILES_H))
+                    .pb(px(4.))
                     .children(tiles.iter().map(|stop| {
                         next += 1;
                         self.render_stop(stop, next - 1, highlight == Some(next - 1), level, cx)
@@ -248,9 +251,9 @@ impl Browser {
                     .flex_none()
                     .items_end()
                     .h(px(HEADING_H))
-                    .px(px(10.))
-                    .pb(px(3.))
-                    .text_size(px(12.))
+                    .px(px(ROW_PAD))
+                    .pb(px(4.))
+                    .text_size(px(SMALL))
                     .text_color(t.fg2)
                     .child(*text)
                     .into_any_element(),
@@ -296,9 +299,9 @@ impl Browser {
                 .items_center()
                 .gap(px(ICON_GAP))
                 .h(px(ITEM_H))
-                .px(px(10.))
-                .rounded(px(5.))
-                .when(*current, |d| d.font_weight(gpui::FontWeight(650.)))
+                .px(px(ROW_PAD))
+                .rounded(px(RADIUS - PAD))
+                .when(*current, |d| d.font_weight(STRONG))
                 .child(icon_slot(icon.clone(), t))
                 .child(div().flex_1().min_w_0().truncate().child(label.clone()))
                 .when(branch.is_some(), |d| {
@@ -308,32 +311,38 @@ impl Browser {
                     d.child(
                         div()
                             .flex_none()
-                            .text_size(px(12.))
+                            .text_size(px(SMALL))
                             .text_color(t.fg2)
                             .child(keys.clone()),
                     )
                 }),
-            Look::Tile { icon, tooltip } => div()
+            Look::Tile {
+                icon,
+                name,
+                tooltip,
+            } => div()
                 .id(("menu-stop", ix))
                 .flex()
-                .flex_none()
+                .flex_col()
+                .flex_auto()
                 .items_center()
                 .justify_center()
-                .size(px(38.))
-                .rounded(px(5.))
+                .gap(px(4.))
+                .min_w(px(44.))
+                .px(px(4.))
+                .rounded(px(RADIUS - PAD))
+                .text_size(px(11.5))
+                .line_height(px(14.))
+                .whitespace_nowrap()
                 .child(icon_slot(Some(icon.clone()), t))
+                .child(*name)
                 .when(live, |d| d.tooltip(tip(tooltip.clone(), t))),
-            Look::Choice { label, on } => div()
-                .id(("menu-stop", ix))
-                .flex()
-                .items_center()
-                .h(px(24.))
-                .px(px(5.))
-                .rounded(px(5.))
-                .text_size(px(12.))
-                .text_color(if *on { t.fg } else { t.fg2 })
-                .when(*on, |d| d.font_weight(gpui::FontWeight(650.)))
-                .child(*label),
+            Look::Choice { label, on } => segment(("menu-stop", ix), *label, *on, true, t)
+                .h(px(CHOICE))
+                .px(px(7.))
+                .rounded(px(4.))
+                .text_size(px(SMALL))
+                .when(lit && !on, |d| d.text_color(t.fg)),
             Look::Tag { tag, on } => {
                 let color: Hsla = rgb(tag.color()).into();
                 let rings = vec![surface::ring(t.fg, 3.5), surface::ring(t.window_bg, 2.)];
@@ -342,9 +351,8 @@ impl Browser {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(30.))
-                    .h(px(26.))
-                    .rounded(px(5.))
+                    .size(px(CHOICE))
+                    .rounded(px(4.))
                     .child(
                         div()
                             .size(px(12.))
@@ -354,20 +362,33 @@ impl Browser {
                             .border_color(rgba(0x0000001a))
                             .when(*on, |d| d.shadow(rings)),
                     )
-                    .tooltip(tip(
-                        format!("{} {}", if *on { "Remove" } else { "Tag" }, tag.name()),
-                        t,
-                    ))
             }
         };
-        let hover = t.hover;
-        base.when(lit, |d| d.bg(hover))
-            .when(!stop.enabled, |d| d.opacity(0.38))
+        let ink = t.fg;
+        let chosen = matches!(stop.look, Look::Choice { on: true, .. });
+        let ring = lit && chosen && self.menu.as_ref().is_some_and(|menu| menu.by_keys);
+        base.when(lit && !chosen, |d| d.bg(ink.opacity(LIT)))
+            .when(ring, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(4.))
+                        .border_2()
+                        .border_color(t.focus),
+                )
+            })
+            .when(live && stop.enabled, |d| {
+                d.active(move |s| s.bg(ink.opacity(PRESSED)))
+            })
+            .when(!stop.enabled, |d| d.opacity(DISABLED))
             .when(live, |d| {
                 d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     this.hover_menu(ix, branch, level, *hovered, cx);
                 }))
             })
+            // The sheet has the keyboard already, and its keys with it.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .when(live && stop.enabled, |d| {
                 let (run, keep_open) = (stop.run.clone(), stop.keep_open);
                 d.on_click(cx.listener(move |this, _, window, cx| {
@@ -376,6 +397,38 @@ impl Browser {
             })
             .into_any_element()
     }
+}
+
+/// A sheet's width: the full width with tiles or choices in it, otherwise
+/// what the longest row needs.
+pub(super) fn width(rows: &[Row], window: &Window) -> f32 {
+    let needs = |row: &Row| match row {
+        Row::Tiles(_) => MENU_W,
+        Row::Group(_, _, stops) => match stops.first().map(|stop| &stop.look) {
+            Some(Look::Choice { .. }) if stops.len() > 3 => SORT_W,
+            _ => MENU_W,
+        },
+        Row::Stop(Stop {
+            look: Look::Item { label, keys, .. },
+            ..
+        }) => {
+            let text = |text, size, weight| f32::from(text_width(window, text, size, weight));
+            let label = text(label, LABEL, STRONG) + ICON_SLOT + ICON_GAP;
+            // The gap before a shortcut keeps it apart from the label.
+            let keys = if keys.is_empty() {
+                // Room for the arrow of a submenu.
+                ICON_SLOT + ICON_GAP
+            } else {
+                text(keys, SMALL, FontWeight::NORMAL) + 3. * ICON_GAP
+            };
+            (label + keys + 2. * (ROW_PAD + PAD))
+                .ceil()
+                .clamp(MIN_W, MENU_W)
+        }
+        _ => MIN_W,
+    };
+    let room = f32::from(window.viewport_size().width) - 2. * MARGIN;
+    rows.iter().map(needs).fold(MIN_W, f32::max).min(room)
 }
 
 /// A row's icon in the text color, or the same room left empty, so labels

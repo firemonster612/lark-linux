@@ -5,6 +5,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use lark::ops::unescape_mount_field;
+
 use super::rclone::Rclone;
 
 /// The folder Lark mounts accounts in.
@@ -14,20 +16,22 @@ pub fn base() -> PathBuf {
 
 /// rclone mounts as (remote name, mount point).
 pub fn table() -> Vec<(String, PathBuf)> {
-    std::fs::read_to_string("/proc/self/mounts")
+    std::fs::read("/proc/self/mounts")
         .map(|text| parse_proc_mounts(&text))
         .unwrap_or_default()
 }
 
 /// Lines like `gdrive: /home/u/Cloud/gdrive fuse.rclone rw,... 0 0`, with
 /// spaces in paths escaped as `\040`.
-pub fn parse_proc_mounts(text: &str) -> Vec<(String, PathBuf)> {
-    text.lines()
+pub fn parse_proc_mounts(table: &[u8]) -> Vec<(String, PathBuf)> {
+    table
+        .split(|&b| b == b'\n')
         .filter_map(|line| {
-            let mut fields = line.split(' ');
+            let mut fields = line.split(|&b| b == b' ');
             let (source, target, fstype) = (fields.next()?, fields.next()?, fields.next()?);
-            (fstype == "fuse.rclone").then_some(())?;
-            remote_of(&unescape(source)).map(|name| (name, PathBuf::from(unescape(target))))
+            (fstype == b"fuse.rclone").then_some(())?;
+            let name = remote_of(unescape_mount_field(source).to_str()?)?;
+            Some((name, PathBuf::from(unescape_mount_field(target))))
         })
         .collect()
 }
@@ -36,27 +40,6 @@ pub fn parse_proc_mounts(text: &str) -> Vec<(String, PathBuf)> {
 fn remote_of(source: &str) -> Option<String> {
     let (name, _) = source.split_once(':')?;
     (!name.is_empty() && !name.contains('/')).then(|| name.to_string())
-}
-
-fn unescape(field: &str) -> String {
-    let mut out = String::new();
-    let mut rest = field;
-    while let Some(at) = rest.find('\\') {
-        out.push_str(&rest[..at]);
-        let code = rest.get(at + 1..at + 4);
-        match code.and_then(|c| u8::from_str_radix(c, 8).ok()) {
-            Some(byte) => {
-                out.push(byte as char);
-                rest = &rest[at + 4..];
-            }
-            None => {
-                out.push('\\');
-                rest = &rest[at + 1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 /// Why Lark won't mount at `dir`: it must be missing or an empty folder.
@@ -151,7 +134,8 @@ mod tests {
 
     #[test]
     fn reads_linux_mounts() {
-        let text = "proc /proc proc rw 0 0\n\
+        let text = b"proc /proc proc rw 0 0\n\
+            /dev/sdb1 /media/caf\xe9 vfat rw 0 0\n\
             gdrive: /home/u/Cloud/gdrive fuse.rclone rw,nosuid 0 0\n\
             Work\\040Drive:Docs /mnt/work\\040drive fuse.rclone rw 0 0\n\
             sshfs#x: /mnt/x fuse.sshfs rw 0 0\n";

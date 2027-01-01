@@ -39,8 +39,16 @@ fn perform(action: Action, target: Target, rc: Option<Rclone>) -> Result<Outcome
         Action::Link(expires) => Ok(Outcome::Link(target.link(rclone?, expires)?, expires)),
         Action::Pin | Action::Sync(_) | Action::Release(_) => {
             let rc = rclone?;
-            if control::Queue::read(rc, &target.account.name)?.pending(Path::new(&target.relative))
-            {
+            // Before the queue: a file closed in between is queued by then.
+            let local = match &action {
+                Action::Sync(pin) | Action::Release(pin) => Some(pin.local()),
+                _ => None,
+            };
+            let edited = |path: &PathBuf| control::open_for_writing(path);
+            if edited(&target.path()) || local.as_ref().is_some_and(edited) {
+                return Err("Close the files you are editing in this item first.".into());
+            }
+            if control::Queue::read(&target.account.name)?.pending(Path::new(&target.relative)) {
                 return Err("Wait for uploads to finish first.".into());
             }
             match action {
@@ -192,12 +200,9 @@ impl Browser {
     }
 
     pub(in crate::ui) fn pause_cloud(&mut self, name: String, pause: bool, cx: &mut Context<Self>) {
-        let Some(rc) = self.cloud.rclone() else {
-            return;
-        };
         let key = name.clone();
         self.run(
-            move || control::throttle(&rc, &key, pause),
+            move || control::throttle(&key, pause),
             move |b, result, cx| match result {
                 Ok(()) => {
                     b.cloud.paused.insert(name, pause);
@@ -308,14 +313,14 @@ impl Browser {
     }
 
     fn check_pause(&mut self, account: &Account, cx: &mut Context<Self>) {
-        let Some(rc) = self.cloud.rclone().filter(|_| account.owned) else {
+        if !account.owned {
             return;
-        };
+        }
         let serial = self.cloud.serial;
         let name = account.name.clone();
         let key = name.clone();
         self.run(
-            move || control::paused(&rc, &key),
+            move || control::paused(&key),
             move |b, paused, cx| {
                 if b.cloud.serial == serial {
                     if let Some(paused) = paused {
@@ -348,4 +353,29 @@ pub(in crate::ui) fn verbs(path: &Path) -> Vec<Verb> {
     dropbox::Client::connect()
         .and_then(|mut c| c.options(path))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_actions_refuse_a_file_still_being_written() {
+        let mount = tempfile::tempdir().unwrap();
+        let account = Account {
+            name: "lark-test-open".into(),
+            kind: "drive".into(),
+            mount: Some(mount.path().into()),
+            owned: true,
+            view: None,
+        };
+        let target = account.target(&mount.path().join("draft"), false).unwrap();
+        let _writer = std::fs::File::create(target.path()).unwrap();
+        let rc = Rclone {
+            bin: "/nonexistent/rclone".into(),
+            config: None,
+        };
+        let error = perform(Action::Pin, target, Some(rc)).err().unwrap();
+        assert!(error.contains("Close the files"), "{error}");
+    }
 }

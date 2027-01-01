@@ -1,7 +1,6 @@
 # Modules where waiting on a clock is the job.
 
 # Poll a child process against its timeout or cancel flag.
-src/archive/external.rs      # checks the extractor's space budget while it runs
 src/media.rs                 # a preview helper
 src/ui/actions/clipboard.rs  # wl-paste
 src/ui/cloud/rclone.rs       # rclone, and its socket, which gives no ready signal
@@ -9,7 +8,6 @@ src/ui/preview/document/convert.rs  # a document converter
 src/ui/preview/player/stream.rs     # ffprobe
 
 # Redraw progress that a worker thread updates.
-src/ui/actions.rs     # a running file operation
 src/ui/archive.rs     # an archive job
 src/ui/properties.rs  # running size totals
 src/ui/cloud/setup.rs # rclone's sign-in link, once printed
@@ -26,9 +24,10 @@ src/ui/feedback.rs     # hides a notice once read
 src/ui/surprises.rs    # ends a surprise when its show is over
 src/ui/menu/submenu.rs # hover intent before a submenu switches
 src/ui/preview.rs      # loads once the selection settles
+src/ui/browser/navigation.rs  # the same, for the next Miller column
 src/ui/preview/model.rs  # renders finely once input settles
-src/ui/preview/player.rs # the playback clock. Also frees textures after a delay, as photo.rs does below
+src/ui/preview/player.rs # the playback clock
 
 # Baseline: workarounds. Only remove lines.
 src/ui/mod.rs            # waits up to 160 ms for Wayland's output size at startup
-src/ui/preview/photo.rs  # frees textures 250 ms after close in case a frame still draws them
+src/ui/preview/retired.rs  # frees textures 250 ms after close in case a frame still draws them

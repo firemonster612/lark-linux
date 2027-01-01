@@ -3,11 +3,13 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::listing::{natural_cmp, Entry, Listing};
-use super::search::Criteria;
+use super::listing::{Entry, Listing};
+use super::natural_order::NameKeys;
+use super::search::{Criteria, Scope};
 use super::tagged;
 use super::view::{ListingOptions, Sort, SortKey};
 
@@ -21,7 +23,7 @@ pub struct Display {
 /// Indices of `entries` to show in the chosen sort order.
 pub fn visible_order(entries: &[Entry], display: Display, filter: &str) -> Vec<usize> {
     let filter = filter.to_lowercase();
-    let mut order: Vec<usize> = (0..entries.len())
+    let shown: Vec<usize> = (0..entries.len())
         .filter(|&i| {
             let e = &entries[i];
             (display.listing.show_hidden || !e.is_hidden())
@@ -30,16 +32,20 @@ pub fn visible_order(entries: &[Entry], display: Display, filter: &str) -> Vec<u
         .collect();
     let sort = display.sort;
     if sort.key == SortKey::Recent {
-        return order;
+        return shown;
     }
-    // Looked up once per entry, not in every comparison.
+    let entry = |at: usize| &entries[shown[at]];
+    let all = 0..shown.len();
+    // Built once per entry, not in every comparison.
+    let names = NameKeys::new(all.clone().map(|at| entry(at).name.as_str()));
     let kinds: Vec<&str> = if sort.key == SortKey::Kind {
-        entries.iter().map(Entry::kind).collect()
+        all.clone().map(|at| entry(at).kind()).collect()
     } else {
         Vec::new()
     };
+    let mut order: Vec<usize> = all.collect();
     order.sort_by(|&ia, &ib| {
-        let (a, b) = (&entries[ia], &entries[ib]);
+        let (a, b) = (entry(ia), entry(ib));
         if display.listing.folders_first && a.is_dir != b.is_dir {
             return b.is_dir.cmp(&a.is_dir);
         }
@@ -50,14 +56,29 @@ pub fn visible_order(entries: &[Entry], display: Display, filter: &str) -> Vec<u
             SortKey::Size => a.size.cmp(&b.size),
             SortKey::Kind => kinds[ia].cmp(kinds[ib]),
         }
-        .then_with(|| natural_cmp(&a.name, &b.name));
+        .then_with(|| names.get(ia).cmp(names.get(ib)));
         if sort.ascending {
             ord
         } else {
             ord.reverse()
         }
     });
-    order
+    order.into_iter().map(|at| shown[at]).collect()
+}
+
+/// The item `counts` of `old` for the folders in `entries` with the same path
+/// and modification time.
+fn carried_counts(old: &Listing, counts: &[Option<u32>], entries: &[Entry]) -> Vec<Option<u32>> {
+    let known: HashMap<_, _> = old
+        .entries
+        .iter()
+        .zip(counts)
+        .filter_map(|(e, count)| Some(((&e.path, e.modified?), (*count)?)))
+        .collect();
+    entries
+        .iter()
+        .map(|e| known.get(&(&e.path, e.modified?)).copied())
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -86,6 +107,35 @@ struct Visit {
     scroll_top: usize,
 }
 
+/// A value that counts each time it was open to change, so a reader can tell
+/// that it is as it was without keeping a copy.
+#[derive(Default)]
+pub struct Counted<T> {
+    value: T,
+    changes: u64,
+}
+
+impl<T> Counted<T> {
+    pub fn changes(this: &Self) -> u64 {
+        this.changes
+    }
+}
+
+impl<T> Deref for Counted<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T> DerefMut for Counted<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.changes += 1;
+        &mut self.value
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Selection {
     paths: HashSet<PathBuf>,
@@ -102,7 +152,7 @@ pub struct Pane {
     /// Listing indices currently shown, in display order.
     pub visible: Vec<usize>,
     /// Listing indices of selected entries.
-    pub selected: HashSet<usize>,
+    pub selected: Counted<HashSet<usize>>,
     pub lead: Option<usize>,
     anchor: Option<usize>,
     pub filter: String,
@@ -130,7 +180,7 @@ impl Pane {
             listing: None,
             counts: Vec::new(),
             visible: Vec::new(),
-            selected: HashSet::new(),
+            selected: Counted::default(),
             lead: None,
             anchor: None,
             filter: String::new(),
@@ -157,8 +207,6 @@ impl Pane {
         !self.forward.is_empty()
     }
 
-    /// Opens `dir` as a new visit and returns the load generation.
-    /// `scroll_top` is the first visible index in the folder being left.
     /// Scrolls to visible index `scroll_top` when the first load lands, as
     /// for a pane restored after a restart.
     pub fn scroll_on_load(&mut self, scroll_top: usize) {
@@ -167,6 +215,8 @@ impl Pane {
         }
     }
 
+    /// Opens `dir` as a new visit and returns the load generation.
+    /// `scroll_top` is the first visible index in the folder being left.
     pub fn navigate(&mut self, dir: PathBuf, pick: Pick, scroll_top: usize) -> u64 {
         let visit = self.visit(scroll_top);
         self.back.push(visit);
@@ -203,12 +253,12 @@ impl Pane {
     }
 
     /// Reads the folder again, keeping the filter, selection and scroll position.
-    /// A folder that hasn't loaded yet keeps what it was going to select.
+    /// A folder that hasn't loaded yet keeps those it was going to get.
     pub fn reload(&mut self, scroll_top: usize) -> u64 {
-        let pick = if self.selected.is_empty() {
-            self.pending.take().map_or(Pick::Nothing, |(pick, _)| pick)
-        } else {
-            Pick::Kept(self.selection())
+        let (pick, scroll_top) = match self.pending.take() {
+            Some(pending) if self.selected.is_empty() => pending,
+            _ if self.selected.is_empty() => (Pick::Nothing, scroll_top),
+            _ => (Pick::Kept(self.selection()), scroll_top),
         };
         self.reload_selecting(pick, scroll_top)
     }
@@ -286,16 +336,24 @@ impl Pane {
         Some(scroll_top)
     }
 
-    pub fn counts_loaded(&mut self, generation: u64, counts: Vec<Option<u32>>) {
-        if generation == self.generation && counts.len() == self.counts.len() {
-            self.counts = counts;
+    /// Whether some folder shown has no item count yet.
+    pub fn misses_counts(&self) -> bool {
+        let mut counted = self.entries().iter().zip(&self.counts);
+        counted.any(|(e, count)| e.is_dir && count.is_none())
+    }
+
+    /// Takes the item `counts` of `listing`, which may have been replaced since.
+    pub fn counts_loaded(&mut self, listing: &Listing, counts: &[Option<u32>]) {
+        let found = carried_counts(listing, counts, self.entries());
+        for (count, found) in self.counts.iter_mut().zip(found) {
+            *count = count.or(found);
         }
     }
 
     /// Swaps in a fresh listing of the same folder, as when it changed on
-    /// disk. Keeps the filter, and the selection, lead and anchor of entries
-    /// that still exist.
-    pub fn relist(&mut self, listing: Listing, counts: Vec<Option<u32>>, display: Display) {
+    /// disk. Keeps the filter, the selection, lead and anchor of entries that
+    /// still exist, and the item counts of folders that didn't change.
+    pub fn relist(&mut self, listing: Listing, display: Display) {
         let index: HashMap<&PathBuf, usize> = listing
             .entries
             .iter()
@@ -309,10 +367,22 @@ impl Pane {
             .filter_map(|&ix| find(Some(ix)))
             .collect();
         let (lead, anchor) = (find(self.lead), find(self.anchor));
-        (self.selected, self.lead, self.anchor) = (selected, lead, anchor);
-        self.counts = counts;
+        (*self.selected, self.lead, self.anchor) = (selected, lead, anchor);
+        self.counts = match &self.listing {
+            Some(old) => carried_counts(old, &self.counts, &listing.entries),
+            None => vec![None; listing.entries.len()],
+        };
         self.listing = Some(Arc::new(listing));
         self.refresh(display);
+    }
+
+    /// Whether what it lists comes from its folder alone, rather than a search
+    /// of many.
+    pub fn lists_one_folder(&self) -> bool {
+        match &self.search {
+            Some(criteria) => criteria.scope == Scope::Folder,
+            None => self.home_search.is_none(),
+        }
     }
 
     pub fn sort(&self, fallback: Sort) -> Sort {
@@ -336,7 +406,7 @@ impl Pane {
         let shown: HashSet<usize> = self.visible.iter().copied().collect();
         self.selected.retain(|ix| shown.contains(ix));
         if !self.lead.is_some_and(|ix| self.selected.contains(&ix)) {
-            self.lead = self.selected.iter().next().copied();
+            self.lead = self.first_selected();
         }
         if !self.anchor.is_some_and(|ix| shown.contains(&ix)) {
             self.anchor = self.lead;
@@ -394,7 +464,7 @@ impl Pane {
                 anchor = Some(ix);
             }
         }
-        self.selected = selected;
+        *self.selected = selected;
         self.lead = lead.or(first);
         self.anchor = anchor.or(self.lead);
     }
@@ -479,6 +549,16 @@ impl Pane {
         }
     }
 
+    /// The scroll position a folder that hasn't loaded will get.
+    pub fn scroll_to_come(&self) -> Option<usize> {
+        self.pending.as_ref().map(|&(_, top)| top)
+    }
+
+    fn first_selected(&self) -> Option<usize> {
+        let mut shown = self.visible.iter().copied();
+        shown.find(|ix| self.selected.contains(ix))
+    }
+
     pub fn selected_paths(&self) -> Vec<PathBuf> {
         let entries = self.selected_entries().into_iter();
         entries.map(|e| e.path.clone()).collect()
@@ -533,7 +613,7 @@ impl Pane {
                 .selected
                 .contains(&ix)
                 .then_some(ix)
-                .or_else(|| self.selected.iter().next().copied());
+                .or_else(|| self.first_selected());
         } else if extend {
             self.extend_to(pos);
         } else {
@@ -567,7 +647,7 @@ impl Pane {
     }
 
     pub fn select_all(&mut self) {
-        self.selected = self.visible.iter().copied().collect();
+        *self.selected = self.visible.iter().copied().collect();
         if self.lead.is_none() {
             self.lead = self.visible.first().copied();
             self.anchor = self.lead;
@@ -592,7 +672,7 @@ impl Pane {
             .and_then(|a| self.visible.iter().position(|&ix| ix == a))
             .unwrap_or(pos);
         let (lo, hi) = (anchor.min(pos), anchor.max(pos));
-        self.selected = self.visible[lo..=hi].iter().copied().collect();
+        *self.selected = self.visible[lo..=hi].iter().copied().collect();
         self.lead = Some(self.visible[pos]);
         if self.anchor.is_none() {
             self.anchor = self.lead;

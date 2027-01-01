@@ -8,66 +8,32 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use super::collisions;
-use super::control::Gate;
 use super::copy::{copy_top, remove_sources, stamp, tree_size, Progress};
-use super::placed::{fingerprint, TreeStamp};
+use super::placed::{fingerprint, Fingerprint, TreeStamp};
 use super::{
     create_named, fail, on_fuse, parent_real, rename_noreplace, Batch, Conflict, Control, Failure,
     MoveSources, Placed, SourceIdentity,
 };
 
-/// Copies or moves `sources` into the folder `dest`. Never overwrites: a taken
-/// name becomes "name (1).ext". Progress reports (bytes copied, bytes to copy);
-/// moves that rename count no bytes.
+/// Copies or moves `sources` into the folder `dest`, and captures each undo entry
+/// as soon as its item is placed. Never overwrites: a taken name becomes
+/// "name (1).ext" unless `control` has or gets another choice, which it waits for
+/// before anything changes. Progress reports (bytes copied, bytes to copy); moves
+/// that rename count no bytes.
 /// A move across filesystems copies, then removes only source items that are
-/// unchanged since they were copied, and reports any it left in place.
-/// Setting `cancel` stops between items and abandons a copy in progress, which
-/// leaves nothing behind; the rest land in `skipped`.
-#[cfg(test)]
-pub(super) fn transfer(
-    sources: &[PathBuf],
-    dest: &Path,
-    cut: bool,
-    cancel: &std::sync::atomic::AtomicBool,
-    progress: impl FnMut(u64, u64),
-) -> Batch {
-    transfer_steps(sources, dest, cut, None, cancel.into(), progress, None)
-}
-
-/// Transfers items and captures each undo entry as soon as its item is placed.
-/// A checked move uses the identities saved on its first attempt. `control`
-/// can pause or cancel it, and decides what happens to taken names, waiting
-/// for a choice before anything changes if it has none.
+/// unchanged since they were copied, and reports any it left in place. A checked
+/// move uses the identities saved on its first attempt.
+/// Cancelling stops between items and abandons a copy in progress, which leaves
+/// nothing behind; the rest land in `skipped`.
 pub fn transfer_tracked(
     sources: &[PathBuf],
     dest: &Path,
     cut: bool,
     expected: Option<&MoveSources>,
     control: &Control,
-    progress: impl FnMut(u64, u64),
+    mut progress: impl FnMut(u64, u64),
 ) -> (Batch, Vec<Placed>) {
     let mut placed = Vec::new();
-    let batch = transfer_steps(
-        sources,
-        dest,
-        cut,
-        expected,
-        control.into(),
-        progress,
-        Some(&mut placed),
-    );
-    (batch, placed)
-}
-
-fn transfer_steps(
-    sources: &[PathBuf],
-    dest: &Path,
-    cut: bool,
-    expected: Option<&MoveSources>,
-    gate: Gate,
-    mut progress: impl FnMut(u64, u64),
-    record: Option<&mut Vec<Placed>>,
-) -> Batch {
     let mut out = Batch::default();
     let dest_real = match open_dir(dest) {
         Ok(real) => real,
@@ -75,7 +41,7 @@ fn transfer_steps(
             for src in sources {
                 out.fail(src, error.clone());
             }
-            return out;
+            return (out, placed);
         }
     };
     let mut steps = Vec::new();
@@ -90,13 +56,10 @@ fn transfer_steps(
             None => out.fail(src, format!("Cannot transfer {}", src.display())),
         }
     }
-    let mut merged = Vec::new();
-    if let Some(control) = gate.control {
-        (steps, merged) = collisions::resolve(steps, cut, control, &mut out);
-    }
-    run_steps(steps, cut, gate, &mut progress, &mut out, record);
-    collisions::finish_merges(merged, gate, &mut out);
-    out
+    let (steps, merged) = collisions::resolve(steps, cut, control, &mut out);
+    run_steps(steps, cut, control, &mut progress, &mut out, &mut placed);
+    collisions::finish_merges(merged, control, &mut out);
+    (out, placed)
 }
 
 /// One source to put into `dest` under `name`, or a numbered name.
@@ -210,16 +173,16 @@ pub(super) fn open_dir(dest: &Path) -> Result<PathBuf, String> {
 pub(super) fn run_steps(
     steps: Vec<Step>,
     cut: bool,
-    gate: Gate,
+    control: &Control,
     progress: &mut dyn FnMut(u64, u64),
     out: &mut Batch,
-    mut record: Option<&mut Vec<Placed>>,
+    record: &mut Vec<Placed>,
 ) {
     // Rename first, so only what must be copied is sized.
     let mut copies = Vec::new();
     for step in steps {
         let src = step.src.as_path();
-        if gate.stopped() {
+        if control.stopped() {
             out.skipped.push(src.to_owned());
             continue;
         }
@@ -230,8 +193,8 @@ pub(super) fn run_steps(
             continue;
         };
         let is_dir = meta.is_dir();
-        if let Err(e) = check_source(src, is_dir, &step.dest, cut) {
-            out.fail(src, e);
+        if let Err(failure) = check_source(src, is_dir, &step.dest, cut) {
+            out.failed.push(failure);
             continue;
         }
         if step.conflict == Conflict::Skip && step.taken() {
@@ -258,9 +221,7 @@ pub(super) fn run_steps(
             });
             match result {
                 Ok((to, ())) => {
-                    if let Some(items) = record.as_deref_mut() {
-                        items.push(record_renamed(&step, &to, &meta));
-                    }
+                    record.push(record_renamed(&step, &to, &meta));
                     out.done.push((src.clone(), to));
                 }
                 Err(e) if e.raw_os_error() == Some(libc::EXDEV) => copies.push(step),
@@ -290,16 +251,16 @@ pub(super) fn run_steps(
         done: 0,
         total: copies
             .iter()
-            .try_fold(0, |sum, step| Some(sum + tree_size(&step.src, gate)?))
+            .try_fold(0, |sum, step| Some(sum + tree_size(&step.src, control)?))
             .unwrap_or(0),
-        gate,
+        control,
         report: progress,
     };
     progress.report();
     for mut step in copies {
         let source = step.src.clone();
         let src = source.as_path();
-        if gate.stopped() {
+        if control.stopped() {
             out.skipped.push(src.to_owned());
             continue;
         }
@@ -317,7 +278,7 @@ pub(super) fn run_steps(
         let copy = collisions::placing(&mut step, out, |step| copy_top(src, step, &mut progress));
         let (to, copied) = match copy {
             Ok(copy) => copy,
-            Err(_) if gate.cancelled() => {
+            Err(_) if control.is_cancelled() => {
                 out.skipped.push(src.to_owned());
                 continue;
             }
@@ -330,25 +291,20 @@ pub(super) fn run_steps(
                 continue;
             }
         };
-        let placed = record.is_some().then(|| {
-            let print = fs::symlink_metadata(&to).ok().and_then(|meta| {
-                let top = copied.last()?;
-                (stamp(&meta) == top.to_stamp)
-                    .then(|| fingerprint(&to, &meta))
-                    .flatten()
-            });
-            Placed {
-                from: src.to_owned(),
-                to: to.clone(),
-                print,
-                before_rename: None,
-            }
+        let print = fs::symlink_metadata(&to).ok().and_then(|meta| {
+            let top = copied.last()?;
+            (stamp(&meta) == top.to_stamp)
+                .then(|| fingerprint(&to, &meta))
+                .flatten()
         });
         let error = match cut.then(|| remove_sources(&copied, &to)) {
             None | Some(Ok(None)) => {
-                if let (Some(items), Some(placed)) = (record.as_deref_mut(), placed) {
-                    items.push(placed);
-                }
+                record.push(Placed {
+                    from: src.to_owned(),
+                    to: to.clone(),
+                    print,
+                    before_rename: None,
+                });
                 out.done.push((src.to_owned(), to));
                 continue;
             }
@@ -356,10 +312,8 @@ pub(super) fn run_steps(
             Some(Err(e)) => e,
         };
         out.failed.push(Failure {
-            source: src.to_owned(),
-            error,
             copy: Some(to),
-            changed: false,
+            ..Failure::new(src, error)
         });
     }
 }
@@ -370,12 +324,20 @@ pub(super) fn check_source(
     is_dir: bool,
     dest_real: &Path,
     cut: bool,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     if is_dir {
-        let real = fs::canonicalize(src).map_err(|e| fail("Cannot read", src, e))?;
+        let real =
+            fs::canonicalize(src).map_err(|e| Failure::new(src, fail("Cannot read", src, e)))?;
         if dest_real.starts_with(&real) {
             let verb = if cut { "move" } else { "copy" };
-            return Err(format!("Cannot {verb} {} into itself", src.display()));
+            let name = src.file_name().unwrap_or(src.as_os_str()).to_string_lossy();
+            return Err(Failure {
+                into_itself: true,
+                ..Failure::new(
+                    src,
+                    format!("Can't {verb} “{name}” into itself. Choose a different folder."),
+                )
+            });
         }
     }
     Ok(())
@@ -383,18 +345,20 @@ pub(super) fn check_source(
 
 fn record_renamed(step: &Step<'_>, to: &Path, meta: &fs::Metadata) -> Placed {
     let before = TreeStamp::of(meta);
-    let after = fs::symlink_metadata(to).ok().filter(|meta| {
-        let after = TreeStamp::of(meta);
-        before
-            == TreeStamp {
-                ctime: before.ctime,
-                ..after
-            }
-    });
+    let after = fs::symlink_metadata(to)
+        .ok()
+        .filter(|meta| before.same_after_rename(TreeStamp::of(meta)));
     Placed {
         from: step.src.to_owned(),
         to: to.to_owned(),
-        print: after.and_then(|meta| fingerprint(to, &meta)),
+        print: after.and_then(|meta| match step.expected {
+            // `check_undo` just read the children.
+            Expected::Undo(item) => item.print.map(|print| Fingerprint {
+                root: TreeStamp::of(&meta),
+                ..print
+            }),
+            _ => fingerprint(to, &meta),
+        }),
         before_rename: Some(before),
     }
 }

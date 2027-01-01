@@ -10,18 +10,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{div, prelude::*, px, AnyElement, Context, KeyDownEvent, SharedString, Window};
+use gpui::{prelude::*, px, AnyElement, Context, KeyDownEvent, Window};
 use lark::archive::{self, Format, Progress};
+
+use crate::browse::format;
 
 use super::browser::Browser;
 use super::text_field::TextField;
 use super::theme::Theme;
 use super::widgets::controls as ui;
-use super::widgets::dialog::{self, Modal};
+use super::widgets::dialog::{self, Dialog, Modal, Sheet};
 use compress::Compress;
 use contents::Contents;
-
-const SHEET_W: f32 = 540.;
 
 /// True for archives Lark can browse.
 pub(super) fn supported(path: &Path) -> bool {
@@ -33,6 +33,56 @@ pub(super) struct ArchiveDialog {
     /// The job this dialog shows, while it runs.
     job: Option<Job>,
     pub(super) modal: Modal,
+}
+
+impl Dialog for ArchiveDialog {
+    const NAME: &'static str = "Archive";
+    const WIDTH: f32 = dialog::FORM;
+
+    fn modal(b: &mut Browser) -> Option<&mut Modal> {
+        b.archive.as_mut().map(|d| &mut d.modal)
+    }
+
+    fn text(b: &mut Browser, _: usize) -> Option<&mut TextField> {
+        b.compress_form().map(|c| &mut c.name)
+    }
+
+    fn edited(b: &mut Browser, _: usize, _: &mut Context<Browser>) {
+        if let Some(c) = b.compress_form() {
+            c.error = None;
+        }
+    }
+
+    fn submit(b: &mut Browser, _: &mut Window, cx: &mut Context<Browser>) {
+        let Some(dialog) = b.archive.as_mut().filter(|d| d.job.is_none()) else {
+            return;
+        };
+        match &mut dialog.stage {
+            Stage::Compress(_) => b.submit_compress(cx),
+            Stage::Contents(c) => {
+                c.open_lead();
+                cx.notify();
+            }
+            Stage::Extract { .. } => b.close_archive(cx),
+        }
+    }
+
+    /// A running job carries on and reports by notice.
+    fn close(b: &mut Browser, _: &mut Window, cx: &mut Context<Browser>) {
+        b.close_archive(cx);
+    }
+
+    fn key(
+        b: &mut Browser,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Browser>,
+    ) -> bool {
+        match b.archive.as_ref().map(|d| (&d.job, &d.stage)) {
+            Some((None, Stage::Contents(_))) => b.contents_key(e, window, cx),
+            _ => false,
+        }
+    }
 }
 
 enum Stage {
@@ -92,10 +142,12 @@ impl Browser {
         let Some(path) = self.selected_archive(supported, cx) else {
             return;
         };
-        self.open_archive_dialog(Stage::Contents(Contents::new(path.clone())), window, cx);
+        let contents = Contents::new(path.clone());
+        let reading = contents.reading.clone();
+        self.open_archive_dialog(Stage::Contents(contents), window, cx);
         let archive = path.clone();
         self.run(
-            move || archive::list(&archive),
+            move || archive::list(&archive, &reading),
             move |this, result, cx| {
                 if let Some(Stage::Contents(c)) = this.archive.as_mut().map(|d| &mut d.stage) {
                     if c.archive == path {
@@ -133,7 +185,7 @@ impl Browser {
             let text = "Archives in the Trash can't be extracted. Put them back first.";
             return self.archive_failed(text.into(), cx);
         }
-        let name = file_name(&archive);
+        let name = format::file_name(&archive);
         let folder = archive.parent().map(Path::to_path_buf).unwrap_or_default();
         let order = self.history_order();
         self.start_archive_job(
@@ -146,7 +198,7 @@ impl Browser {
                 if let Some(undo) = undo {
                     this.record_history(order, vec![undo]);
                 }
-                let text = format!("Extracted {name} to {}", file_name(&out));
+                let text = format!("Extracted {name} to {}", format::file_name(&out));
                 this.show_notice(text, false, cx);
                 this.refresh_after(&[folder], vec![out], cx);
             },
@@ -175,7 +227,10 @@ impl Browser {
         // One dialog replacing another keeps the original focus.
         let fallback = self.files_focus.clone();
         let previous = self.archive.as_mut().map(|d| &mut d.modal);
-        let modal = Modal::open(previous, &fallback, window, cx);
+        let mut modal = Modal::open(previous, &fallback, window, cx);
+        if matches!(stage, Stage::Compress(_)) {
+            modal.focus_first();
+        }
         self.menu = None;
         self.archive = Some(ArchiveDialog {
             stage,
@@ -203,7 +258,12 @@ impl Browser {
     /// Shows `message` in the dialog, or as a notice when it's closed.
     fn archive_failed(&mut self, message: String, cx: &mut Context<Self>) {
         match self.archive.as_mut().filter(|d| d.modal.is_open()) {
-            Some(dialog) => dialog.stage.set_error(Some(message)),
+            Some(dialog) => {
+                dialog.stage.set_error(Some(message));
+                if matches!(dialog.stage, Stage::Compress(_)) {
+                    dialog.modal.focus_first();
+                }
+            }
             None => self.show_notice(message, true, cx),
         }
         cx.notify();
@@ -222,6 +282,7 @@ impl Browser {
         let progress = Arc::new(Progress::default());
         if let Some(dialog) = &mut self.archive {
             dialog.stage.set_error(None);
+            dialog.modal.focus_sheet();
             dialog.job = Some(Job {
                 label,
                 progress: progress.clone(),
@@ -292,29 +353,6 @@ impl Browser {
         self.close_archive(cx);
     }
 
-    fn archive_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = self.archive.as_mut() else {
-            return;
-        };
-        cx.stop_propagation();
-        let key = event.keystroke.key.as_str();
-        if dialog.job.is_some() {
-            if key == "escape" {
-                self.close_archive(cx);
-            }
-            return;
-        }
-        match &mut dialog.stage {
-            Stage::Compress(_) => self.compress_key(event, cx),
-            Stage::Contents(_) => self.contents_key(event, window, cx),
-            Stage::Extract { .. } => {
-                if matches!(key, "escape" | "enter") {
-                    self.close_archive(cx);
-                }
-            }
-        }
-    }
-
     pub(super) fn render_archive(
         &mut self,
         window: &mut Window,
@@ -325,100 +363,37 @@ impl Browser {
             return None;
         };
         let dialog = self.archive.as_ref()?;
-        let viewport = window.viewport_size();
-        let focused = dialog.modal.focus.is_focused(window);
         let t = &self.theme;
-        let parts = match (&dialog.job, &dialog.stage) {
-            (Some(job), _) => job_parts(job, t, cx),
-            (None, Stage::Compress(c)) => self.compress_parts(c, focused, cx),
-            (None, Stage::Contents(c)) => self.contents_parts(c, viewport.height, cx),
-            (None, Stage::Extract { archive, error }) => Parts {
-                title: format!("Extract {}", file_name(archive)),
-                body: Vec::new(),
-                status: error.clone().unwrap_or_default().into(),
-                status_error: true,
-                buttons: vec![ui::button("archive-close", "Close", true, true, t)
-                    .on_click(cx.listener(|this, _, _, cx| this.close_archive(cx)))
-                    .into_any_element()],
-            },
+        let sheet = match (&dialog.job, &dialog.stage) {
+            (Some(job), _) => job_sheet(job, t, cx),
+            (None, Stage::Compress(c)) => self.compress_sheet(c, &dialog.modal, window, cx),
+            (None, Stage::Contents(c)) => self.contents_sheet(c, window.viewport_size().height, cx),
+            (None, Stage::Extract { archive, error }) => {
+                let title = format!("Extract {}", format::file_name(archive));
+                Sheet::new(dialog::title(title, t))
+                    .rows(error.clone().map(|error| ui::failure(error, t)))
+                    .buttons([ui::button("archive-close", "Close", true, true, t)
+                        .on_click(cx.listener(|this, _, _, cx| this.close_archive(cx)))])
+            }
         };
-        let sheet = div()
-            .id("archive")
-            .key_context("Archive")
-            .track_focus(&dialog.modal.focus)
-            .flex()
-            .flex_col()
-            .on_key_down(cx.listener(Self::archive_key))
-            .child(dialog::title(parts.title, t))
-            .child(dialog::body(
-                div().id("archive-body").children(parts.body),
-                None,
-                t,
-            ))
-            .child(dialog::actions(
-                Some(dialog::status(parts.status, parts.status_error, t)),
-                parts.buttons,
-            ));
-        Some(dialog::frame(
-            &dialog.modal,
-            p,
-            SHEET_W,
-            sheet,
-            cx.listener(|this, _, _, cx| this.close_archive(cx)),
-            window,
-            t,
-        ))
+        Some(sheet.show::<ArchiveDialog>(&dialog.modal, p, window, cx, t))
     }
 }
 
-/// What a dialog stage puts in the shared card.
-struct Parts {
-    title: String,
-    body: Vec<AnyElement>,
-    status: SharedString,
-    status_error: bool,
-    buttons: Vec<AnyElement>,
-}
-
 /// A progress bar with Hide and Cancel.
-fn job_parts(job: &Job, t: &Theme, cx: &mut Context<Browser>) -> Parts {
+fn job_sheet(job: &Job, t: &Theme, cx: &mut Context<Browser>) -> Sheet {
     let fraction = job.progress.fraction();
-    let bar = div()
-        .mt(px(4.))
-        .h(px(4.))
-        .w_full()
-        .rounded(px(2.))
-        .bg(t.fg.opacity(0.12))
-        .child(
-            div()
-                .h_full()
-                .rounded(px(2.))
-                .bg(t.accent)
-                .w(gpui::relative(fraction.unwrap_or(0.))),
-        );
     let status = match fraction {
         Some(f) => format!("{}% done", (f * 100.).floor()),
         None => "Starting…".into(),
     };
-    Parts {
-        title: job.label.clone(),
-        body: vec![bar.into_any_element()],
-        status: status.into(),
-        status_error: false,
-        buttons: vec![
-            ui::button("archive-hide", "Hide", false, true, t)
-                .on_click(cx.listener(|this, _, _, cx| this.close_archive(cx)))
-                .into_any_element(),
+    Sheet::new(dialog::title(job.label.clone(), t))
+        .row(ui::meter(fraction.unwrap_or(0.), t).flex_none().my(px(4.)))
+        .status(status, false, t)
+        .buttons([
             ui::button("archive-cancel", "Cancel", false, true, t)
-                .on_click(cx.listener(|this, _, _, cx| this.cancel_archive_job(cx)))
-                .into_any_element(),
-        ],
-    }
-}
-
-fn file_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || path.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    )
+                .on_click(cx.listener(|this, _, _, cx| this.cancel_archive_job(cx))),
+            ui::button("archive-hide", "Hide", false, true, t)
+                .on_click(cx.listener(|this, _, _, cx| this.close_archive(cx))),
+        ])
 }

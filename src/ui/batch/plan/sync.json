@@ -1,0 +1,6 @@
+{
+  "check": "src/ui/batch/plan/properties.rs",
+  "covered": {
+    "src/ui/batch/plan.rs": "ee5d49e8c56023df9d04832b678d09e862c3db29de0eeb0ad6ae1f74eb0ab29c"
+  }
+}

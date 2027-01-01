@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use lark::ops::{clone_or_copy, renameat2, Placed};
 
+use crate::ui::cloud::control::has_writer;
+
 pub(super) const CONFLICT: &str = "conflicted copy";
 /// Name prefix of the private folders that hold displaced files.
 pub(super) const HOLD: &str = ".tmp";
@@ -89,6 +91,11 @@ impl Snapshot {
 
     pub fn is_missing(&self) -> bool {
         self.entry.is_none()
+    }
+
+    pub fn has_writer(&self) -> bool {
+        let entry = self.entry.as_ref();
+        entry.is_some_and(|entry| entry.has_writer(&self.parent.at(&self.name)))
     }
 
     pub fn remove(self, pin: &Path) -> io::Result<bool> {
@@ -188,9 +195,10 @@ impl Tree {
         }
     }
 
+    /// Whether `path` still holds what was read.
     fn matches(&self, path: &Path) -> bool {
         match self {
-            Self::File(proof) => proof.moved_to(path.to_owned()).unchanged(),
+            Self::File(proof) => proof.unchanged_at(path),
             Self::Folder(id, children) => Directory::open(path).is_ok_and(|dir| {
                 dir.id == *id
                     && names(&dir.anchor()).is_ok_and(|actual| actual.len() == children.len())
@@ -201,14 +209,31 @@ impl Tree {
         }
     }
 
+    /// `matches` after a rename, which moves a file's own change time.
+    fn matches_moved(&self, path: &Path) -> bool {
+        match self {
+            Self::File(proof) => proof.moved_to(path.to_owned()).unchanged(),
+            Self::Folder(..) => self.matches(path),
+        }
+    }
+
+    fn has_writer(&self, path: &Path) -> bool {
+        match self {
+            Self::File(..) => has_writer(path),
+            Self::Folder(_, children) => children
+                .iter()
+                .any(|(name, child)| child.has_writer(&path.join(name))),
+        }
+    }
+
     fn discard(&self, path: &Path, hold: &Path) -> io::Result<bool> {
         match self {
             Self::File(..) => {
                 let checked = hold.join("checked");
-                if !self.matches(path) || !take(path, &checked)? {
+                if !self.matches_moved(path) || !take(path, &checked)? {
                     return Ok(false);
                 }
-                if !self.matches(&checked) {
+                if !self.matches_moved(&checked) {
                     restore(&checked, path)?;
                     return Ok(false);
                 }
@@ -278,8 +303,9 @@ fn publish_children(
 }
 
 // Move a verified local entry to private storage before discarding it. If the
-// rename picked up a concurrent edit, restore it and publish the incoming copy
-// under a new name. The quarantine stays on disk if recovery itself fails.
+// rename picked up a concurrent edit or an open file, restore it and publish
+// the incoming copy under a new name. The quarantine stays on disk if recovery
+// itself fails.
 fn apply(
     old: Option<&Tree>,
     incoming: Option<&Path>,
@@ -293,7 +319,9 @@ fn apply(
     if !take(local, &displaced)? {
         return place(incoming, local, false);
     }
-    if !old.matches(&displaced) {
+    // A program that has the file open would go on writing to the discarded one.
+    // With none, and no way to open it by name here, what matches stays so.
+    if old.has_writer(&displaced) || !old.matches_moved(&displaced) {
         restore(&displaced, local)?;
         return place(incoming, local, false);
     }

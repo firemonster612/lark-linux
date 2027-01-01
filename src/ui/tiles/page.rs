@@ -11,7 +11,11 @@ use super::super::positioned;
 use crate::browse::{listing::Entry, view::View};
 use crate::ui::{
     browser::Browser,
-    motion::{Presence, Rect, Spring, SpringRect, SNAPPY},
+    columns,
+    grid::{self, art_bounds},
+    list,
+    motion::{Presence, Rect, Spring, SpringRect, QUICK, SNAPPY},
+    widgets::ROW_ART_W,
 };
 
 #[derive(Default)]
@@ -54,12 +58,11 @@ impl Painted {
 struct Item {
     rect: Rect,
     entry: Entry,
-    amount: String,
+    second_line: String,
 }
 
-#[derive(Default)]
 pub(in crate::ui) struct Snapshot {
-    icons: bool,
+    view: View,
     items: Vec<Item>,
 }
 
@@ -83,12 +86,12 @@ impl Browser {
                 Some(Item {
                     rect,
                     entry: entry.clone(),
-                    amount: self.amount(entry, ix),
+                    second_line: self.second_line(entry, ix),
                 })
             })
             .collect();
         Snapshot {
-            icons: self.view() == View::Icons,
+            view: self.view(),
             items,
         }
     }
@@ -103,44 +106,44 @@ impl Snapshot {
                 let r = item.rect;
                 let e = &item.entry;
                 let cell = positioned(r).flex().items_center();
-                if !self.icons {
-                    return cell.gap(px(8.)).pl(px(8.)).child(browser.row_art(e)).child(
-                        browser
-                            .item_name(window, e, r.width - 60., FontWeight::NORMAL)
-                            .0,
-                    );
-                }
-                let scale = f32::from(browser.saved.settings.icon_size) / 72.;
-                let icon_h = if e.is_dir {
-                    100.
-                } else if browser.thumbs.get(&e.path, e.modified).is_some() {
-                    104.
-                } else {
-                    92.
+                let row = match self.view {
+                    View::Icons => None,
+                    View::List => Some((list::ROW_PAD_L, list::ART_GAP)),
+                    View::Columns => Some((columns::ROW_PAD, columns::ROW_GAP)),
                 };
-                let (art, w, h) = browser.item_art(
-                    e,
-                    (170. * scale).min(r.width - 26.),
-                    (icon_h * scale).min(r.height - 60.),
-                );
+                if let Some((pad, gap)) = row {
+                    let room = r.width - pad - ROW_ART_W - gap - pad;
+                    let (name, _) = browser.item_name(window, e, room, FontWeight::NORMAL);
+                    return cell
+                        .gap(px(gap))
+                        .pl(px(pad))
+                        .child(browser.row_art(e))
+                        .child(name);
+                }
+                let picture = browser.thumbs.get(&e.path, e.modified).is_some();
+                let icon_size = browser.saved.settings.icon_size;
+                let (max_w, max_h) = art_bounds(picture, e.is_dir, icon_size, (r.width, r.height));
+                let (art, w, h) = browser.item_art(e, max_w, max_h);
                 cell.flex_col()
                     .child(
                         div()
-                            .h(px(r.height - 42.))
+                            .mt(px(grid::PAD))
+                            .h(px(r.height - 2. * grid::PAD - grid::CAPTION_H))
+                            .mb(px(grid::PAD))
                             .flex()
                             .items_center()
                             .child(div().w(px(w)).h(px(h)).child(art)),
                     )
                     .child(
                         browser
-                            .item_name(window, e, r.width - 20., FontWeight::NORMAL)
+                            .item_name(window, e, r.width - 2. * grid::PAD, FontWeight::NORMAL)
                             .0,
                     )
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(browser.theme.fg2)
-                            .child(item.amount.clone()),
+                            .child(item.second_line.clone()),
                     )
             }))
     }
@@ -175,6 +178,13 @@ impl Default for PageSlide {
 }
 
 impl PageSlide {
+    /// Brings the page in where it stands, for another desk or view.
+    pub fn fade_in(&mut self) {
+        *self = PageSlide::default();
+        self.visibility = Presence::hidden_with(QUICK);
+        self.visibility.show();
+    }
+
     pub fn navigate(&mut self, from: PathBuf, to: &Path, backward: bool, page: Snapshot) {
         let dir = if backward { -1. } else { 1. };
         let (mut offset, mut visibility) = match self.previous.take() {
@@ -308,26 +318,24 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn page() -> Snapshot {
+        Snapshot {
+            view: View::Icons,
+            items: Vec::new(),
+        }
+    }
+
     #[test]
     fn back_during_arrival_retains_position_and_velocity() {
         let mut slide = PageSlide::default();
-        slide.navigate(
-            "/parent".into(),
-            Path::new("/parent/child"),
-            false,
-            Snapshot::default(),
-        );
+        slide.navigate("/parent".into(), Path::new("/parent/child"), false, page());
         let departing = &mut slide.previous.as_mut().unwrap().offset;
         departing.advance(std::time::Duration::from_millis(32));
         let position = departing.value();
         let velocity = departing.velocity();
         assert!(position < 0. && velocity < 0.);
-        slide.navigate(
-            "/parent/child".into(),
-            Path::new("/parent"),
-            true,
-            Snapshot::default(),
-        );
+        slide.navigate("/parent/child".into(), Path::new("/parent"), true, page());
         assert_eq!(slide.offset.value(), position);
         assert_eq!(slide.offset.velocity(), velocity);
         assert_eq!(slide.offset.target(), 0.);

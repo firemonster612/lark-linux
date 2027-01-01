@@ -1,13 +1,17 @@
 //! Markup commands: selection, tool settings, arranging, history, typing,
 //! keys and saving.
 
+use std::sync::Arc;
+
 use gpui::{ClipboardItem, Context, KeyDownEvent};
 
 use crate::ui::text_field::{FieldKey, TextField};
 
 use super::edit::Order;
 use super::marks::{Mark, Pt, Shape, Tool, COLORS, LENS_ZOOM_RANGE};
-use super::{edit, export, marks, Notice, Photo, Typing, DUPLICATE_PX, MAX_TEXT_CHARS};
+use super::{
+    decode_in_turn, edit, export, marks, Notice, Photo, Typing, DUPLICATE_PX, MAX_TEXT_CHARS,
+};
 
 impl Photo {
     /// Selects mark `i` and shows its color and size in the toolbar.
@@ -250,8 +254,9 @@ impl Photo {
         if self.saving || self.history.marks.is_empty() {
             return;
         }
+        let version = p.version;
         let (image, marks, source) = (
-            p.image.clone(),
+            p.pixels().cloned(),
             self.history.marks.clone(),
             self.path.clone(),
         );
@@ -261,13 +266,27 @@ impl Photo {
             error: false,
         });
         cx.spawn(async move |this, cx| {
-            let saved = cx
-                .background_executor()
-                .spawn(async move {
-                    let drawn = export::render(&image, &marks)?;
-                    export::save_copy(&source, &drawn).map_err(|e| e.to_string())
-                })
-                .await;
+            let executor = cx.background_executor().clone();
+            let image = match image {
+                Some(image) => Ok(image),
+                None => {
+                    decode_in_turn(&executor, source.clone(), Some(version), |source| {
+                        Ok(Arc::new(export::decode(&source)?.into_rgba8()))
+                    })
+                    .await
+                }
+            };
+            let saved = match image {
+                Ok(image) => {
+                    executor
+                        .spawn(async move {
+                            let drawn = export::render(&image, &marks)?;
+                            export::save_copy(&source, &drawn).map_err(|e| e.to_string())
+                        })
+                        .await
+                }
+                Err(e) => Err(e),
+            };
             this.update(cx, |p, cx| {
                 p.saving = false;
                 p.notice = Some(match saved {

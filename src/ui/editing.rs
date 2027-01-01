@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    anchored, deferred, div, prelude::*, px, AnyElement, ClipboardItem, Context, FocusHandle,
-    KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Subscription, Window,
+    anchored, deferred, div, prelude::*, px, AnyElement, Context, FocusHandle, KeyDownEvent,
+    MouseButton, MouseDownEvent, Pixels, Subscription, Window,
 };
 use lark::ops;
 
@@ -22,7 +22,8 @@ use super::chrome::focus_halo;
 use super::text_field::{FieldKey, TextField};
 use super::theme;
 
-const RENAME_H: Pixels = px(20.);
+/// The box of an inline rename: a 20 px line and its 2 px border.
+pub(super) const RENAME_H: f32 = 24.;
 
 pub(super) enum EditTarget {
     Rename(PathBuf),
@@ -157,15 +158,20 @@ impl Browser {
         window.focus(&self.edit_focus);
     }
 
-    /// Finishes the edit: `keep` applies a valid rename, otherwise it is
-    /// dropped. A location edit always ends without navigating.
+    /// Finishes the edit: `keep` applies a valid rename and says why it drops
+    /// another. Otherwise the edit is dropped. A location edit always ends without navigating.
     fn end_edit(&mut self, keep: bool, cx: &mut Context<Self>) {
         let Some(edit) = self.edit.take() else {
             return;
         };
         if let (EditTarget::Rename(path), true) = (edit.target, keep) {
-            if let Ok(Some(name)) = self.checked_name(&path, edit.field.text()) {
-                self.rename(path, name, cx);
+            match self.checked_name(&path, edit.field.text()) {
+                Ok(Some(name)) => self.rename(path, name, cx),
+                Ok(None) => {}
+                Err(problem) => {
+                    let kept = crate::browse::format::file_name(&path);
+                    self.show_notice(format!("{kept} keeps its name. {problem}"), true, cx);
+                }
             }
         }
         cx.notify();
@@ -214,8 +220,7 @@ impl Browser {
         // The field owns every key that reaches it, used or not.
         cx.stop_propagation();
         let before = edit.field.text().to_string();
-        let paste = || cx.read_from_clipboard().and_then(|c| c.text());
-        let result = edit.field.key(&event.keystroke, paste);
+        let result = edit.field.press(&event.keystroke, cx);
         let text = edit.field.text().to_string();
         if text != before {
             edit.error = None;
@@ -226,11 +231,6 @@ impl Browser {
             EditTarget::Location => None,
         };
         match result {
-            FieldKey::Changed => cx.notify(),
-            FieldKey::Copied(text) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                cx.notify();
-            }
             FieldKey::Submit => match renaming {
                 None if is_remote_url(&text) => {
                     self.edit = None;
@@ -249,7 +249,7 @@ impl Browser {
                 self.end_edit(false, cx);
                 window.focus(&self.files_focus);
             }
-            FieldKey::Ignored => {}
+            _ => cx.notify(),
         }
     }
 
@@ -322,6 +322,25 @@ impl Browser {
         );
     }
 
+    /// Opens a path typed in the one field, as the location bar would.
+    pub(super) fn open_typed_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let (id, generation) = (self.pane_id, self.pane.generation());
+        self.run(
+            move || resolve_location(&path).map_err(|_| format!("No folder at {}", path.display())),
+            move |this, result, cx| match result {
+                Ok((dir, pick)) => {
+                    this.with_pane(id, |this| {
+                        if this.pane.generation() == generation {
+                            this.navigate(dir, pick, cx);
+                        }
+                    });
+                }
+                Err(error) => this.show_notice(error, true, cx),
+            },
+            cx,
+        );
+    }
+
     /// Closes the location bar and opens `dir`. The files take focus once
     /// the field is gone.
     fn open_location(&mut self, dir: PathBuf, pick: Pick, cx: &mut Context<Self>) {
@@ -352,6 +371,7 @@ impl Browser {
                 .text_size(px(12.5))
                 .line_height(px(17.))
                 .text_color(t.error)
+                .text_left()
                 .whitespace_normal()
                 .child(text);
             // Below the field, or above it when the window ends first. The
@@ -381,7 +401,7 @@ impl Browser {
             .h(height)
             .bg(t.window_bg)
             .text_color(t.fg)
-            .border_color(if invalid { t.error } else { t.accent })
+            .border_color(if invalid { t.error } else { t.focus })
             .on_key_down(cx.listener(Self::edit_key))
             .on_mouse_down(
                 MouseButton::Left,
@@ -400,17 +420,15 @@ impl Browser {
             .children(error)
     }
 
-    /// The inline rename box for a grid cell (`centered`) or a row.
-    pub(super) fn rename_field(&self, centered: bool, cx: &mut Context<Self>) -> AnyElement {
-        self.edit_field(RENAME_H, cx)
-            .flex()
-            .max_w_full()
-            .when(centered, |d| d.max_w(px(160.)).justify_center())
+    /// The inline rename box, as wide as its item's room for a name.
+    pub(super) fn rename_field(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.edit_field(px(RENAME_H), cx)
+            .w_full()
             .px(px(4.))
             .rounded(px(4.))
             .border_2()
-            .text_size(px(12.5))
-            .line_height(px(16.))
+            .text_size(px(super::widgets::NAME_SIZE))
+            .line_height(px(20.))
             .into_any_element()
     }
 
@@ -436,7 +454,7 @@ impl Browser {
             .flex_1()
             .min_w_0()
             .h(height)
-            .child(focus_halo(("location-halo", invalid as usize), ring, t, cx))
+            .child(focus_halo(("location-halo", invalid as usize), ring, t))
             .child(
                 self.edit_field(height, cx)
                     .flex_1()
@@ -451,7 +469,7 @@ impl Browser {
 
 /// Bytes of `name` that F2 selects: before the extension for files, all of
 /// it for folders and dotfiles.
-fn stem_len(name: &str, is_dir: bool) -> usize {
+pub(super) fn stem_len(name: &str, is_dir: bool) -> usize {
     match name.rfind('.') {
         Some(dot) if dot > 0 && !is_dir => dot,
         _ => name.len(),
@@ -459,12 +477,12 @@ fn stem_len(name: &str, is_dir: bool) -> usize {
 }
 
 /// Why Linux would refuse `name` as a file name.
-fn name_problem(name: &str) -> Option<String> {
+pub(super) fn name_problem(name: &str) -> Option<String> {
     if name.is_empty() {
         Some("A name can't be empty.".into())
     } else if name == "." || name == ".." {
         Some(format!("\"{name}\" is reserved. Pick another name."))
-    } else if name.contains('/') {
+    } else if name.contains(['/', '\0']) {
         Some("Names can't contain \"/\".".into())
     } else {
         None
@@ -525,7 +543,6 @@ fn parse_location(text: &str, home: &Path, cwd: &Path, trash: &Path) -> Result<L
     Ok(Location::Path(path))
 }
 
-/// `text` after `scheme` (matched ignoring ASCII case) and any slashes.
 /// Whether the location bar holds a network address for `connect_url`.
 fn is_remote_url(text: &str) -> bool {
     const SCHEMES: [&str; 6] = ["smb", "sftp", "dav", "davs", "webdav", "webdavs"];
@@ -534,6 +551,7 @@ fn is_remote_url(text: &str) -> bool {
         .is_some_and(|(scheme, _)| SCHEMES.iter().any(|s| scheme.eq_ignore_ascii_case(s)))
 }
 
+/// `text` after `scheme` (matched ignoring ASCII case) and any slashes.
 fn strip_scheme<'a>(text: &'a str, scheme: &str) -> Option<&'a str> {
     let head = text.get(..scheme.len())?;
     head.eq_ignore_ascii_case(scheme)
@@ -575,6 +593,7 @@ mod tests {
         assert!(name_problem("").is_some());
         assert!(name_problem("..").is_some());
         assert!(name_problem("a/b").is_some());
+        assert!(name_problem("a\0b").is_some());
         assert_eq!(name_problem("Résumé 2024 写真.pdf"), None);
     }
 

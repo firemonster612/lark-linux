@@ -1,105 +1,47 @@
 //! The Find Files dialog. It edits a `Criteria` and runs it in the active
-//! pane, optionally saving it under a name for the sidebar.
-//!
-//! It owns the keyboard while open. Tab and Shift+Tab move between rows.
-//! Text rows take typing. On Look in and Kind, Left and Right change the
-//! choice. On Tags, Left and Right move between tags and Space toggles one.
-//! Enter searches, and saves too from the Save as row. Escape closes.
+//! pane, optionally saving it under a name for the sidebar. Enter in a text
+//! box searches, and saves too once Save as has a new name. On Tags, Left
+//! and Right move between tags and Space toggles one.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use gpui::{
-    div, prelude::*, px, rgb, AnyElement, ClipboardItem, Context, KeyDownEvent, MouseButton,
-    MouseDownEvent, Window,
-};
+use gpui::{div, prelude::*, px, rgb, AnyElement, Context, FocusHandle, KeyDownEvent, Window};
 
 use super::super::browser::Browser;
-use super::super::text_field::{FieldKey, TextField};
-use super::super::theme::Theme;
+use super::super::text_field::TextField;
 use super::super::widgets::controls as ui;
-use super::super::widgets::dialog::{self, Modal};
+use super::super::widgets::dialog::{self, cycle, text_box, Modal, Sheet, TextBox};
 use crate::browse::search::{Criteria, Kind, SavedSearch, Scope, CONTENT_KIB};
 use crate::browse::settings::Tag;
 use crate::browse::{format, places};
 
-const SHEET_W: f32 = 560.;
-
-/// A row the keyboard can be on, in display order.
+/// The dialog's text boxes, in display order.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Stop {
+enum Text {
     Name,
     Glob,
-    Scope,
-    Kind,
     MinSize,
     MaxSize,
     Since,
     Through,
-    Tags,
     Content,
     Label,
 }
 
-const STOPS: [Stop; 11] = [
-    Stop::Name,
-    Stop::Glob,
-    Stop::Scope,
-    Stop::Kind,
-    Stop::MinSize,
-    Stop::MaxSize,
-    Stop::Since,
-    Stop::Through,
-    Stop::Tags,
-    Stop::Content,
-    Stop::Label,
-];
+const TEXTS: usize = Text::Label as usize + 1;
 
-type Getter = fn(&mut Browser) -> Option<&mut TextField>;
-
-fn getter<const I: usize>(b: &mut Browser) -> Option<&mut TextField> {
-    b.searches.dialog.as_mut().map(|d| &mut d.fields[I])
-}
-
-/// `TextField::render` needs a plain function per field.
-const GETTERS: [Getter; 8] = [
-    getter::<0>,
-    getter::<1>,
-    getter::<2>,
-    getter::<3>,
-    getter::<4>,
-    getter::<5>,
-    getter::<6>,
-    getter::<7>,
-];
-
-impl Stop {
-    /// The index of this row's text field, if it has one.
-    fn field(self) -> Option<usize> {
-        Some(match self {
-            Stop::Name => 0,
-            Stop::Glob => 1,
-            Stop::MinSize => 2,
-            Stop::MaxSize => 3,
-            Stop::Since => 4,
-            Stop::Through => 5,
-            Stop::Content => 6,
-            Stop::Label => 7,
-            Stop::Scope | Stop::Kind | Stop::Tags => return None,
-        })
-    }
-
+impl Text {
     fn placeholder(self) -> &'static str {
         match self {
-            Stop::Name => "Part of the name",
-            Stop::Glob => "*.pdf or IMG_????.jpg",
-            Stop::MinSize => "Min, e.g. 1 MB",
-            Stop::MaxSize => "Max, e.g. 2 GiB",
-            Stop::Since => "From YYYY-MM-DD",
-            Stop::Through => "To YYYY-MM-DD",
-            Stop::Content => "Text inside the file",
-            Stop::Label => "Name it to keep it in places",
-            Stop::Scope | Stop::Kind | Stop::Tags => "",
+            Text::Name => "Part of the name",
+            Text::Glob => "*.pdf or IMG_????.jpg",
+            Text::MinSize => "Min, e.g. 1 MB",
+            Text::MaxSize => "Max, e.g. 2 GB",
+            Text::Since => "From YYYY-MM-DD",
+            Text::Through => "To YYYY-MM-DD",
+            Text::Content => "Text inside the file",
+            Text::Label => "Name it to keep it in places",
         }
     }
 }
@@ -107,15 +49,16 @@ impl Stop {
 pub(in crate::ui) struct Dialog {
     replacing: Option<String>,
     rename_only: bool,
-    fields: [TextField; 8],
+    fields: [TextField; TEXTS],
+    /// The saved name of the search the dialog opened on, or empty.
+    known: String,
     scope: Scope,
     kind: Kind,
     tags: BTreeSet<Tag>,
     /// The folder the search starts from, unless it covers all of Home.
     dir: PathBuf,
-    active: Stop,
-    /// The tag Space toggles while on the Tags row.
-    tag_cursor: usize,
+    /// The row of tags, which Left and Right stay in.
+    tag_row: FocusHandle,
     error: Option<&'static str>,
     modal: Modal,
 }
@@ -126,42 +69,72 @@ impl Dialog {
     }
 
     fn criteria(&self) -> Criteria {
-        let text = |stop: Stop| {
-            let i = stop.field().expect("text row");
-            self.fields[i].text().to_owned()
-        };
+        let text = |text: Text| self.fields[text as usize].text().to_owned();
         Criteria {
-            name: text(Stop::Name),
-            glob: text(Stop::Glob),
+            name: text(Text::Name),
+            glob: text(Text::Glob),
             scope: self.scope,
             kind: self.kind,
             tags: self.tags.clone(),
-            min_size: text(Stop::MinSize),
-            max_size: text(Stop::MaxSize),
-            since: text(Stop::Since),
-            through: text(Stop::Through),
-            content: text(Stop::Content),
+            min_size: text(Text::MinSize),
+            max_size: text(Text::MaxSize),
+            since: text(Text::Since),
+            through: text(Text::Through),
+            content: text(Text::Content),
         }
     }
 
     fn label(&self) -> &str {
-        self.fields[7].text().trim()
-    }
-
-    fn step(&mut self, by: isize) {
-        let at = STOPS.iter().position(|&s| s == self.active).unwrap_or(0);
-        let next = (at as isize + by).rem_euclid(STOPS.len() as isize) as usize;
-        self.active = STOPS[next];
-        if let Some(i) = self.active.field() {
-            self.fields[i].select_all();
-        }
+        self.fields[Text::Label as usize].text().trim()
     }
 }
 
-/// The item `by` steps from `current` in `all`, without wrapping.
-fn shift<T: Copy + PartialEq>(all: &[T], current: T, by: isize) -> T {
-    let at = all.iter().position(|&x| x == current).unwrap_or(0) as isize;
-    all[(at + by).clamp(0, all.len() as isize - 1) as usize]
+impl dialog::Dialog for Dialog {
+    const NAME: &'static str = "SearchDialog";
+    const WIDTH: f32 = dialog::WIDE;
+
+    fn modal(b: &mut Browser) -> Option<&mut Modal> {
+        b.searches.dialog.as_mut().map(|d| &mut d.modal)
+    }
+
+    /// Renaming shows only the name, as the first box.
+    fn text(b: &mut Browser, ix: usize) -> Option<&mut TextField> {
+        let d = b.searches.dialog.as_mut()?;
+        d.fields.get_mut(if d.rename_only {
+            Text::Label as usize
+        } else {
+            ix
+        })
+    }
+
+    fn edited(b: &mut Browser, _: usize, _: &mut Context<Browser>) {
+        if let Some(d) = &mut b.searches.dialog {
+            d.error = None;
+        }
+    }
+
+    fn submit(b: &mut Browser, window: &mut Window, cx: &mut Context<Browser>) {
+        if let Some(d) = &b.searches.dialog {
+            let save = enter_saves(d.replacing.is_some(), d.label(), &d.known);
+            b.submit_search(save, window, cx);
+        }
+    }
+
+    fn close(b: &mut Browser, _: &mut Window, cx: &mut Context<Browser>) {
+        b.close_search_dialog(cx);
+    }
+}
+
+/// Whether Enter saves the search as well as running it: always while
+/// editing a saved one, otherwise once it has a new name.
+fn enter_saves(editing: bool, label: &str, known: &str) -> bool {
+    editing || (!label.is_empty() && label != known)
+}
+
+/// Whether saving `new` would replace another saved search. `editing` is
+/// the name of the one being edited.
+fn name_taken(saved: &[SavedSearch], editing: Option<&str>, new: &SavedSearch) -> bool {
+    editing != Some(new.label.as_str()) && saved.iter().any(|s| s.label == new.label && s != new)
 }
 
 impl Browser {
@@ -261,19 +234,20 @@ impl Browser {
         ];
         let fallback = self.files_focus.clone();
         let previous = self.searches.dialog.as_mut().map(|d| &mut d.modal);
-        let modal = Modal::open(previous, &fallback, window, cx);
+        let mut modal = Modal::open(previous, &fallback, window, cx);
+        modal.focus_first();
         let mut fields = text.map(|s| TextField::at_end(s.clone()));
-        fields[if rename_only { 7 } else { 0 }].select_all();
+        fields[if rename_only { Text::Label } else { Text::Name } as usize].select_all();
         self.searches.dialog = Some(Dialog {
             replacing,
             rename_only,
             fields,
+            known: label,
             scope: criteria.scope,
             kind: criteria.kind,
             tags: criteria.tags,
             dir,
-            active: if rename_only { Stop::Label } else { Stop::Name },
-            tag_cursor: 0,
+            tag_row: cx.focus_handle(),
             error: None,
             modal,
         });
@@ -304,26 +278,18 @@ impl Browser {
         let dir = dialog.dir.clone();
         let rename = dialog.rename_only;
         if save {
-            let label = dialog.label().to_owned();
-            if let Some(old) = &dialog.replacing {
-                if old != &label
-                    && self
-                        .saved
-                        .settings
-                        .searches()
-                        .iter()
-                        .any(|s| s.label == label)
-                {
-                    dialog.error = Some("A saved search already has that name.");
-                    return cx.notify();
-                }
-                self.saved.settings.remove_search(old);
-            }
-            self.saved.settings.save_search(SavedSearch {
-                label,
+            let search = SavedSearch {
+                label: dialog.label().to_owned(),
                 dir: dir.clone(),
                 criteria: criteria.clone(),
-            });
+            };
+            let editing = dialog.replacing.clone();
+            if name_taken(self.saved.settings.searches(), editing.as_deref(), &search) {
+                dialog.error = Some("A saved search already has that name.");
+                return cx.notify();
+            }
+            let old = editing.unwrap_or_else(|| search.label.clone());
+            self.saved.settings.save_search(&old, search);
             self.save_settings(cx);
         }
         if let Some(dialog) = &mut self.searches.dialog {
@@ -335,59 +301,23 @@ impl Browser {
         window.focus(&self.files_focus);
     }
 
-    fn search_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = self.searches.dialog.as_mut() else {
-            return;
-        };
-        cx.stop_propagation();
-        let key = &event.keystroke;
-        match key.key.as_str() {
-            "tab" => {
-                if !dialog.rename_only {
-                    dialog.step(if key.modifiers.shift { -1 } else { 1 });
+    fn toggle_search_tag(&mut self, tag: Tag, cx: &mut Context<Self>) {
+        self.change_search(
+            |d| {
+                if !d.tags.remove(&tag) {
+                    d.tags.insert(tag);
                 }
-                return cx.notify();
-            }
-            "escape" => return self.close_search_dialog(cx),
-            "enter" => {
-                let save = dialog.replacing.is_some()
-                    || (dialog.active == Stop::Label && !dialog.label().is_empty());
-                return self.submit_search(save, window, cx);
-            }
-            _ => {}
+            },
+            cx,
+        );
+    }
+
+    fn change_search(&mut self, change: impl FnOnce(&mut Dialog), cx: &mut Context<Self>) {
+        if let Some(d) = &mut self.searches.dialog {
+            change(d);
+            d.error = None;
+            cx.notify();
         }
-        if let Some(i) = dialog.active.field() {
-            let paste = || cx.read_from_clipboard().and_then(|c| c.text());
-            match dialog.fields[i].key(key, paste) {
-                FieldKey::Changed => dialog.error = None,
-                FieldKey::Copied(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-                FieldKey::Submit | FieldKey::Cancel | FieldKey::Ignored => return,
-            }
-            return cx.notify();
-        }
-        let by = match key.key.as_str() {
-            "left" => -1,
-            "right" => 1,
-            "space" if dialog.active == Stop::Tags => {
-                let tag = Tag::ALL[dialog.tag_cursor];
-                if !dialog.tags.remove(&tag) {
-                    dialog.tags.insert(tag);
-                }
-                dialog.error = None;
-                return cx.notify();
-            }
-            _ => return,
-        };
-        match dialog.active {
-            Stop::Scope => dialog.scope = shift(&Scope::ALL, dialog.scope, by),
-            Stop::Kind => dialog.kind = shift(&Kind::ALL, dialog.kind, by),
-            Stop::Tags => {
-                dialog.tag_cursor = shift(&[0, 1, 2, 3, 4, 5], dialog.tag_cursor, by);
-            }
-            _ => return,
-        }
-        dialog.error = None;
-        cx.notify();
     }
 
     pub(in crate::ui) fn render_search_dialog(
@@ -401,263 +331,203 @@ impl Browser {
         };
         let dialog = self.searches.dialog.as_ref()?;
         let t = &self.theme;
-        let focused = dialog.modal.focus.is_focused(window);
-        if dialog.rename_only {
-            let input = self.search_input(Stop::Label, focused, cx);
-            let sheet = div()
-                .id("search")
-                .key_context("SearchDialog")
-                .track_focus(&dialog.modal.focus)
-                .flex()
-                .flex_col()
-                .on_key_down(cx.listener(Self::search_key))
-                .child(dialog::title("Rename saved search", t))
-                .child(dialog::body(
-                    div().id("search-rename-body").child(row("Name", input, t)),
-                    None,
-                    t,
-                ))
-                .child(dialog::actions(
-                    dialog.error.map(|e| dialog::status(e, true, t)),
-                    [
-                        ui::button("search-cancel", "Cancel", false, true, t)
-                            .on_click(cx.listener(|b, _, _, cx| b.close_search_dialog(cx))),
-                        ui::button("search-save", "Rename", true, true, t)
-                            .on_click(cx.listener(|b, _, w, cx| b.submit_search(true, w, cx))),
-                    ],
-                ));
-            return Some(dialog::frame(
-                &dialog.modal,
-                p,
-                SHEET_W,
-                sheet,
-                cx.listener(|b, _, _, cx| b.close_search_dialog(cx)),
-                window,
-                t,
-            ));
+        let cancel = ui::button("search-cancel", "Cancel", false, true, t)
+            .on_click(cx.listener(|this, _, _, cx| this.close_search_dialog(cx)));
+        let mut sheet = if dialog.rename_only {
+            let name = self.search_box(Text::Label, 0, window, cx);
+            let rename = ui::button("search-save", "Rename", true, true, t)
+                .on_click(cx.listener(|this, _, w, cx| this.submit_search(true, w, cx)));
+            Sheet::new(dialog::title("Rename saved search", t))
+                .row(ui::row("Name", name, t))
+                .buttons([cancel, rename])
+        } else {
+            let place = match dialog.scope {
+                Scope::Home => "Home".to_owned(),
+                Scope::Folder | Scope::Subfolders => {
+                    places::folder_label(&dialog.dir, &self.roots())
+                }
+            };
+            let named = !dialog.label().is_empty();
+            let save = ui::button("search-save", "Save and search", false, named, t)
+                .why("Name the search under Save as first", t)
+                .when(named, |d| {
+                    d.on_click(cx.listener(|this, _, w, cx| this.submit_search(true, w, cx)))
+                });
+            let run = ui::button("search-run", "Search", true, true, t)
+                .on_click(cx.listener(|this, _, w, cx| this.submit_search(false, w, cx)));
+            Sheet::new(dialog::title(format!("Find in {place}"), t))
+                .rows(self.search_rows(dialog, window, cx))
+                .buttons([cancel, save, run])
+        };
+        if let Some(error) = dialog.error {
+            sheet = sheet.status(error, true, t);
         }
-        let place = match dialog.scope {
-            Scope::Home => "Home".to_owned(),
-            Scope::Folder | Scope::Subfolders => places::folder_label(&dialog.dir, &self.roots()),
-        };
-        let can_save = !dialog.label().is_empty();
+        Some(sheet.show::<Dialog>(&dialog.modal, p, window, cx, t))
+    }
 
-        let scopes = Scope::ALL.map(|scope| {
-            let on = dialog.scope == scope;
-            self.search_choice(("scope", scope as usize), scope.label(), on, cx, move |d| {
-                d.scope = scope;
-                d.active = Stop::Scope;
-            })
+    fn search_rows(
+        &self,
+        dialog: &Dialog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::Div> {
+        let t = &self.theme;
+        let scope = ui::segments(
+            "search-scope",
+            Scope::ALL.map(|scope| (scope, scope.label())),
+            dialog.scope,
+            cx.listener(|this, scope: &Scope, _, cx| {
+                let scope = *scope;
+                this.change_search(|d| d.scope = scope, cx);
+            }),
+            t,
+        );
+        let kind = ui::segments(
+            "search-kind",
+            Kind::ALL.map(|kind| (kind, kind.label())),
+            dialog.kind,
+            cx.listener(|this, kind: &Kind, _, cx| {
+                let kind = *kind;
+                this.change_search(|d| d.kind = kind, cx);
+            }),
+            t,
+        );
+        let tags = Tag::ALL.map(|tag| {
+            let dot = div().size(px(9.)).rounded_full().bg(rgb(tag.color()));
+            let on = dialog.tags.contains(&tag);
+            ui::toggle(("search-tag", tag as usize), tag.name(), dot, on, t)
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_search_tag(tag, cx)))
         });
-        let kinds = Kind::ALL.map(|kind| {
-            let on = dialog.kind == kind;
-            self.search_choice(("kind", kind as usize), kind.label(), on, cx, move |d| {
-                d.kind = kind;
-                d.active = Stop::Kind;
-            })
-        });
-        let on_tags = focused && dialog.active == Stop::Tags;
-        let tags: Vec<_> = Tag::ALL
-            .into_iter()
-            .enumerate()
-            .map(|(i, tag)| {
-                let on = dialog.tags.contains(&tag);
-                let cursor = on_tags && dialog.tag_cursor == i;
-                ui::segment(("tag", i), tag.name(), on, t)
-                    .when(cursor, |d| d.shadow(vec![ui::ring(t)]))
-                    .child(div().size(px(9.)).rounded_full().bg(rgb(tag.color())))
-                    .flex_row_reverse()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(d) = this.searches.dialog.as_mut() {
-                            if !d.tags.remove(&tag) {
-                                d.tags.insert(tag);
-                            }
-                            (d.active, d.tag_cursor, d.error) = (Stop::Tags, i, None);
-                            window.focus(&d.modal.focus);
-                            cx.notify();
-                        }
-                    }))
-            })
-            .collect();
-
-        let track = |stop: Stop| {
-            let lit = focused && dialog.active == stop;
-            ui::segments(t)
-                .flex_shrink()
-                .min_w_0()
-                .flex_wrap()
-                .when(lit, |d| d.shadow(vec![ui::ring(t)]))
-        };
+        let tags = div()
+            .track_focus(&dialog.tag_row)
+            .flex()
+            .flex_wrap()
+            .gap(px(2.))
+            // The first dot lines up with the other controls' text.
+            .ml(px(2.))
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                let back = match e.keystroke.key.as_str() {
+                    "left" => true,
+                    "right" => false,
+                    _ => return,
+                };
+                if let Some(d) = &this.searches.dialog {
+                    cycle(&d.tag_row, back, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .children(tags);
         let limit = format::size(CONTENT_KIB * 1024);
-        let content_hint = format!("Reads the first {limit} of each text file.");
-        let body = div()
-            .id("search-fields")
-            .gap(px(12.))
-            .pt(px(6.))
-            .child(row("Name", self.search_input(Stop::Name, focused, cx), t))
-            .child(row(
-                "Pattern",
-                self.search_input(Stop::Glob, focused, cx),
-                t,
-            ))
-            .child(row(
-                "Look in",
-                div().flex().child(track(Stop::Scope).children(scopes)),
-                t,
-            ))
-            .child(row(
-                "Kind",
-                div().flex().child(track(Stop::Kind).children(kinds)),
-                t,
-            ))
-            .child(row(
-                "Size",
-                self.search_pair(Stop::MinSize, Stop::MaxSize, focused, cx),
-                t,
-            ))
-            .child(row(
-                "Modified",
-                self.search_pair(Stop::Since, Stop::Through, focused, cx),
-                t,
-            ))
-            .child(row(
-                "Tags",
-                div().flex().flex_wrap().gap(px(4.)).children(tags),
-                t,
-            ))
-            .child(row(
-                "Contains",
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(self.search_input(Stop::Content, focused, cx))
-                    .child(ui::note(content_hint, t)),
-                t,
-            ))
-            .child(row(
-                "Save as",
-                self.search_input(Stop::Label, focused, cx),
-                t,
-            ));
-
-        let sheet = div()
-            .id("search")
-            .key_context("SearchDialog")
-            .track_focus(&dialog.modal.focus)
+        let content = div()
             .flex()
             .flex_col()
-            .on_key_down(cx.listener(Self::search_key))
-            .child(dialog::title(format!("Find in {place}"), t))
-            .child(dialog::body(body, None, t))
-            .child(dialog::actions(
-                dialog.error.map(|e| dialog::status(e, true, t)),
-                [
-                    ui::button("search-cancel", "Cancel", false, true, t)
-                        .on_click(cx.listener(|this, _, _, cx| this.close_search_dialog(cx))),
-                    ui::button("search-save", "Save and search", false, can_save, t).when(
-                        can_save,
-                        |d| {
-                            d.on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_search(true, window, cx)
-                            }))
-                        },
-                    ),
-                    ui::button("search-run", "Search", true, true, t).on_click(
-                        cx.listener(|this, _, window, cx| this.submit_search(false, window, cx)),
-                    ),
-                ],
+            .gap(px(4.))
+            .child(self.search_text(Text::Content, window, cx))
+            .child(ui::note(
+                format!("Reads the first {limit} of each text file."),
+                t,
             ));
-
-        Some(dialog::frame(
-            &dialog.modal,
-            p,
-            SHEET_W,
-            sheet,
-            cx.listener(|this, _, _, cx| this.close_search_dialog(cx)),
-            window,
-            t,
-        ))
+        vec![
+            ui::row("Name", self.search_text(Text::Name, window, cx), t),
+            ui::row("Pattern", self.search_text(Text::Glob, window, cx), t),
+            ui::row("Look in", div().flex().child(scope), t),
+            ui::row("Kind", div().flex().child(kind), t),
+            ui::row(
+                "Size",
+                self.search_range(Text::MinSize, Text::MaxSize, window, cx),
+                t,
+            ),
+            ui::row(
+                "Modified",
+                self.search_range(Text::Since, Text::Through, window, cx),
+                t,
+            ),
+            ui::row("Tags", tags, t),
+            ui::row("Contains", content, t),
+            ui::row("Save as", self.search_text(Text::Label, window, cx), t),
+        ]
     }
 
-    /// One choice in the Look in or Kind row.
-    fn search_choice(
+    /// Two boxes for the ends of a range.
+    fn search_range(
         &self,
-        id: (&'static str, usize),
-        label: &'static str,
-        on: bool,
+        from: Text,
+        to: Text,
+        window: &mut Window,
         cx: &mut Context<Self>,
-        pick: impl Fn(&mut Dialog) + 'static,
-    ) -> gpui::Stateful<gpui::Div> {
-        ui::segment(id, label, on, &self.theme).on_click(cx.listener(move |this, _, window, cx| {
-            if let Some(d) = this.searches.dialog.as_mut() {
-                pick(d);
-                d.error = None;
-                window.focus(&d.modal.focus);
-                cx.notify();
-            }
-        }))
-    }
-
-    /// Two inputs for the ends of a range.
-    fn search_pair(&self, a: Stop, b: Stop, focused: bool, cx: &mut Context<Self>) -> gpui::Div {
+    ) -> gpui::Div {
         div()
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(self.search_input(a, focused, cx).flex_1())
+            .child(self.search_text(from, window, cx).flex_1())
             .child(div().text_color(self.theme.fg2).child("to"))
-            .child(self.search_input(b, focused, cx).flex_1())
+            .child(self.search_text(to, window, cx).flex_1())
     }
 
-    /// A text row's input. Clicking it makes it the one that takes keys.
-    fn search_input(
+    fn search_text(
         &self,
-        stop: Stop,
-        focused: bool,
+        text: Text,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let t = &self.theme;
-        let dialog = self
+        self.search_box(text, text as usize, window, cx)
+    }
+
+    /// The box for `text`, as text box `ix` of the dialog.
+    fn search_box(
+        &self,
+        text: Text,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let d = self
             .searches
             .dialog
             .as_ref()
             .expect("search dialog is open");
-        let i = stop.field().expect("text row");
-        let active = focused && dialog.active == stop;
-        ui::input(("search-input", i), active, false, t)
-            .child(dialog.fields[i].render(t, active, stop.placeholder(), cx, GETTERS[i]))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    let Some(d) = this.searches.dialog.as_mut() else {
-                        return;
-                    };
-                    d.active = stop;
-                    let (x, shift) = (event.position.x, event.modifiers.shift);
-                    d.fields[i].mouse_down(x, event.click_count, shift);
-                    window.focus(&d.modal.focus);
-                    cx.notify();
-                }),
-            )
+        let look = TextBox {
+            placeholder: text.placeholder(),
+            ..TextBox::default()
+        };
+        let field = &d.fields[text as usize];
+        text_box::<Dialog>(ix, field, look, &d.modal, window, cx, &self.theme)
     }
 }
 
-/// A labeled row of the dialog.
-fn row(label: &'static str, control: impl IntoElement, t: &Theme) -> gpui::Div {
-    div()
-        .flex()
-        .items_start()
-        .gap(px(16.))
-        .child(
-            div()
-                .flex_none()
-                .w(px(76.))
-                .pt(px(6.))
-                .text_size(px(13.))
-                .text_color(t.fg2)
-                .child(label),
-        )
-        .child(div().flex_1().min_w_0().child(control))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn search(label: &str, name: &str) -> SavedSearch {
+        SavedSearch {
+            label: label.into(),
+            dir: "/home/u".into(),
+            criteria: Criteria {
+                name: name.into(),
+                ..Criteria::default()
+            },
+        }
+    }
+
+    #[test]
+    fn a_new_search_never_replaces_one_with_its_name() {
+        let saved = [search("Invoices", "invoice"), search("Photos", "img")];
+        assert!(name_taken(&saved, None, &search("Invoices", "receipt")));
+        assert!(!name_taken(&saved, None, &search("Invoices", "invoice")));
+        assert!(!name_taken(&saved, None, &search("Receipts", "receipt")));
+        // Editing one may keep its name, but not take another's.
+        let edit = Some("Invoices");
+        assert!(!name_taken(&saved, edit, &search("Invoices", "receipt")));
+        assert!(name_taken(&saved, edit, &search("Photos", "invoice")));
+    }
+
+    #[test]
+    fn enter_saves_once_the_search_has_a_new_name() {
+        assert!(!enter_saves(false, "", ""));
+        assert!(enter_saves(false, "Invoices", ""));
+        assert!(!enter_saves(false, "Invoices", "Invoices"));
+        assert!(enter_saves(true, "Invoices", "Invoices"));
+    }
 }

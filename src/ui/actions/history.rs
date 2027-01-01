@@ -21,11 +21,10 @@ impl Browser {
             return None;
         }
         let action = match self.undoable_transfer() {
-            Some(job) if job.transfer.what.starts_with("Moving") => "Move",
-            Some(_) => "Copy",
+            Some(job) => job.transfer.action?,
             None => self.ops.undo.last()?.action,
         };
-        Some(undo_label(action))
+        Some(format!("Undo {action}"))
     }
 
     fn undoable_transfer(&self) -> Option<&Job<Starter>> {
@@ -34,7 +33,7 @@ impl Browser {
             .jobs
             .iter()
             .rev()
-            .find(|j| j.transfer.undoable && j.id > latest)
+            .find(|j| j.transfer.action.is_some() && j.id > latest)
     }
 
     /// Cancels a transfer newer than the latest completed action, or undoes
@@ -186,7 +185,7 @@ impl Browser {
                 }
                 .into(),
                 dest: source.parent().unwrap_or(Path::new("/")).to_owned(),
-                first: folder_name(&source),
+                first: format::file_name(&source),
                 ..Transfer::default()
             };
             self.start_job(
@@ -199,20 +198,5 @@ impl Browser {
         } else {
             self.run(move || ops::replay(changes, redo), done, cx);
         }
-    }
-}
-
-fn undo_label(action: &str) -> String {
-    format!("Undo {action}")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn undo_label_names_the_action() {
-        assert_eq!(undo_label("Move"), "Undo Move");
-        assert_eq!(undo_label("Rename"), "Undo Rename");
     }
 }

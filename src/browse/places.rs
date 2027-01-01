@@ -1,6 +1,9 @@
 //! Named places: sidebar favorites and the roots that breadcrumbs start from.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+use super::format::file_name;
 
 /// A folder with a name and a line icon from `assets.rs`.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,6 +27,22 @@ pub fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// The XDG data folders: the user's, then the system's from `XDG_DATA_DIRS`.
+pub fn data_dirs() -> Vec<PathBuf> {
+    let system = system_data_dirs(std::env::var_os("XDG_DATA_DIRS"));
+    dirs::data_dir().into_iter().chain(system).collect()
+}
+
+/// Skips empty parts, which would otherwise name the current folder.
+fn system_data_dirs(setting: Option<OsString>) -> Vec<PathBuf> {
+    let setting = setting
+        .filter(|dirs| !dirs.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    std::env::split_paths(&setting)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect()
+}
+
 /// Home, then the XDG user folders and ~/Projects that exist.
 pub fn favorites(home: &Path) -> Vec<Place> {
     let mut out = vec![Place::new("Home", home, "home")];
@@ -43,11 +62,7 @@ pub fn favorites(home: &Path) -> Vec<Place> {
         if out.iter().any(|p| p.path == dir) {
             continue;
         }
-        let label = dir.file_name().map_or_else(
-            || dir.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        out.push(Place::new(label, dir, icon));
+        out.push(Place::new(file_name(&dir), dir, icon));
     }
     out
 }
@@ -96,6 +111,15 @@ pub fn folder_label(dir: &Path, roots: &[Place]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_data_dirs_skip_empty_parts_and_have_a_default() {
+        let dirs = |setting: &str| system_data_dirs(Some(setting.into()));
+        assert_eq!(dirs("/a::/b:"), [Path::new("/a"), Path::new("/b")]);
+        let default = ["/usr/local/share", "/usr/share"].map(PathBuf::from);
+        assert_eq!(dirs(""), default);
+        assert_eq!(system_data_dirs(None), default);
+    }
 
     #[test]
     fn crumbs_start_at_the_deepest_root() {

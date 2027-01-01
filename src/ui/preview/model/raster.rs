@@ -4,6 +4,7 @@
 //! transparent so the preview's own background shows through.
 
 use std::f32::consts::FRAC_PI_2;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread;
@@ -197,7 +198,7 @@ pub fn render(
                     }
                     let rows = out.len() as u32 / (width * 4);
                     tile.clear(sw, rows * ss, i as u32 * TILE_ROWS * ss);
-                    for &t in &bins[i] {
+                    for &t in bins.iter().flat_map(|part| &part[i]) {
                         scene.triangle(t as usize, &mut tile);
                     }
                     tile.resolve(out, width, ss);
@@ -252,12 +253,28 @@ struct Corner {
 }
 
 impl Scene<'_> {
-    /// Lists, for each tile, the triangles that may touch it. Triangles
-    /// crossing the near plane go to every tile.
-    fn bin(&self, tiles: usize, tile_h: f32) -> Vec<Vec<u32>> {
+    /// For each part of the mesh in order, lists by tile the triangles that
+    /// may touch it.
+    fn bin(&self, tiles: usize, tile_h: f32) -> Vec<Vec<Vec<u32>>> {
+        let count = self.mesh.triangles.len();
+        let part = count.div_ceil(8).max(4096);
+        thread::scope(|s| {
+            let parts: Vec<_> = (0..count)
+                .step_by(part)
+                .map(|from| {
+                    s.spawn(move || self.bin_part(from..count.min(from + part), tiles, tile_h))
+                })
+                .collect();
+            parts.into_iter().map(|p| p.join().unwrap()).collect()
+        })
+    }
+
+    /// Triangles crossing the near plane go to every tile.
+    fn bin_part(&self, part: Range<usize>, tiles: usize, tile_h: f32) -> Vec<Vec<u32>> {
         let mut bins = vec![Vec::new(); tiles];
         let last = tiles as i64 - 1;
-        for (t, tri) in self.mesh.triangles.iter().enumerate() {
+        for t in part {
+            let tri = self.mesh.triangles[t];
             let [a, b, c] = tri.map(|i| self.projected[i as usize]);
             let near = [a, b, c].iter().filter(|p| p[2] <= NEAR).count();
             if near == 3 {

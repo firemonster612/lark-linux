@@ -4,16 +4,24 @@ use super::{Device, Link};
 use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::Duration;
 use zbus::blocking::{connection::Builder, fdo::DBusProxy, Connection, Proxy};
 
 const SERVICE: &str = "org.kde.kdeconnect";
 const ROOT: &str = "/modules/kdeconnect";
 
+/// One connection for every call, replaced once the bus has closed it.
 fn bus() -> zbus::Result<Connection> {
-    Builder::session()?
+    static BUS: Mutex<Option<Connection>> = Mutex::new(None);
+    let mut shared = BUS.lock().unwrap();
+    if let Some(bus) = shared.as_ref().filter(|bus| !bus.is_closed()) {
+        return Ok(bus.clone());
+    }
+    let bus = Builder::session()?
         .method_timeout(Duration::from_secs(30))
-        .build()
+        .build()?;
+    Ok(shared.insert(bus).clone())
 }
 
 fn plugin(bus: &Connection, id: &str, name: &str) -> zbus::Result<Proxy<'static>> {

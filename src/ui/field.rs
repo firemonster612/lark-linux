@@ -1,7 +1,7 @@
 //! The one field. Typing in a folder tile, Ctrl+F or the strip's search
-//! glyph drops it from the top strip, with results on a sheet below: files
-//! in the tile, folders to go to, a search of all of Home and commands. The
-//! tile filters to the text as it changes. The field owns every key while
+//! glyph drops it from the top strip, and the sheet it is on grows down to
+//! hold results: files in the tile, folders to go to, a search of all of Home
+//! and commands. The tile filters to the text as it changes. The field owns every key while
 //! open. Enter runs the highlighted result, or keeps the filter when none
 //! is highlighted. Escape puts the tile back as it was.
 
@@ -11,8 +11,9 @@ mod results;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    deferred, div, img, prelude::*, px, AnyElement, ClipboardItem, Context, FocusHandle,
-    KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, ScrollHandle, SharedString, Window,
+    deferred, div, img, prelude::*, px, AnyElement, Context, Div, FocusHandle, FontWeight,
+    HighlightStyle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, ScrollHandle,
+    SharedString, StyledText, Window,
 };
 
 use crate::browse::places;
@@ -20,20 +21,28 @@ use crate::browse::tagged;
 use crate::browse::{format, kind::file_type};
 
 use super::browser::Browser;
-use super::menu::floating;
+use super::menu::{floating, LIT, PRESSED};
 use super::motion::Presence;
 use super::panes::PaneId;
 use super::text_field::{FieldKey, TextField};
 use super::theme;
+use super::widgets::icon_button::BUTTON;
 use super::widgets::{line_icon, CONTROL_GLYPH, ROW_ART_H, ROW_ART_W};
 pub(super) use commands::COMMANDS;
 use results::{Group, Pick, Sources};
 
 const FIELD_H: f32 = 38.;
-const RESULTS_TOP: f32 = 44.;
 const ROW_H: f32 = 36.;
-const LABEL_H: f32 = 27.;
+const LABEL_H: f32 = 28.;
+/// The hairline over a group without a label, with its margins.
+const RULE_H: f32 = 9.;
 const PAD: f32 = 6.;
+const RADIUS: f32 = 10.;
+/// The text, the labels and the titles share a left edge, past the artwork.
+/// The close glyph and the hints share a right one.
+const ROW_PAD: f32 = 8.;
+const ART_GAP: f32 = 10.;
+const TEXT_X: f32 = PAD + ROW_PAD + ROW_ART_W + ART_GAP;
 /// Folders visited this session that Go to remembers.
 const RECENT: usize = 20;
 /// Entries read from a typed path's folder, at most.
@@ -222,18 +231,16 @@ impl Browser {
             let count = results::count(&self.field.groups);
             self.field.highlight = step(self.field.highlight, count, key.key == "down");
             if let Some(ix) = self.field.highlight {
-                let labels = self.field_labels_through(ix);
-                self.field.results_scroll.scroll_to_item(ix + labels);
+                let leads = self.field_leads_through(ix);
+                self.field.results_scroll.scroll_to_item(ix + leads);
             }
             return cx.notify();
         }
         let before = self.field.text.text().to_string();
-        let paste = || cx.read_from_clipboard().and_then(|c| c.text());
-        match self.field.text.key(key, paste) {
+        match self.field.text.press(key, cx) {
             FieldKey::Submit => return self.submit_field(window, cx),
             FieldKey::Cancel => return self.cancel_field(window, cx),
-            FieldKey::Copied(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-            FieldKey::Changed | FieldKey::Ignored => {}
+            _ => {}
         }
         if self.field.text.text() != before {
             self.field_changed(cx);
@@ -242,28 +249,47 @@ impl Browser {
         }
     }
 
-    /// Group labels drawn before row `ix`, for scrolling it into view.
-    fn field_labels_through(&self, ix: usize) -> usize {
+    /// Labels and hairlines drawn before row `ix`, for scrolling it into view.
+    fn field_leads_through(&self, ix: usize) -> usize {
         let mut rows = 0;
-        let mut labels = 0;
-        for group in &self.field.groups {
-            labels += 1;
+        let mut leads = 0;
+        for (n, group) in self.field.groups.iter().enumerate() {
+            leads += usize::from(lead_height(n, group) > 0.);
             rows += group.rows.len();
             if ix < rows {
                 break;
             }
         }
-        labels
+        leads
+    }
+
+    /// The row Enter runs: the picked one, or the first folder for a path.
+    fn enter_row(&self) -> Option<usize> {
+        let path = || results::path_query(self.field.text.text(), &places::home());
+        self.field.highlight.or_else(|| path().map(|_| 0))
     }
 
     /// Enter: runs the highlighted result. With none, a path goes to its
-    /// first folder and other text stays as the tile's filter.
+    /// first folder, or opens as typed when no folder is listed for it, and
+    /// other text stays as the tile's filter.
     fn submit_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let is_path = results::path_query(self.field.text.text(), &places::home()).is_some();
-        let at = self.field.highlight.or(is_path.then_some(0));
-        match at.and_then(|ix| results::row(&self.field.groups, ix)) {
-            Some(row) => self.pick(row.pick.clone(), window, cx),
-            None => {
+        if self.field.highlight.is_none() {
+            // Enter can arrive before a frame draws the last key's results.
+            self.field.groups = self.field_groups();
+        }
+        let path = results::path_query(self.field.text.text(), &places::home());
+        let row = self
+            .enter_row()
+            .and_then(|ix| results::row(&self.field.groups, ix));
+        match (row, path) {
+            (Some(row), _) => self.pick(row.pick.clone(), window, cx),
+            (None, Some((dir, name))) => {
+                self.close_field(window, cx);
+                self.with_pane(self.field.pane, |this| {
+                    this.open_typed_path(dir.join(name), cx)
+                });
+            }
+            (None, None) => {
                 self.close_field(window, cx);
                 self.with_pane(self.field.pane, |this| this.leave_filter(false, window, cx));
             }
@@ -367,8 +393,8 @@ impl Browser {
 
     // ----- Rendering -----
 
-    /// The field over the top strip and its results below, while open or
-    /// leaving. It grows down from the strip and leaves the same way.
+    /// The field over the top strip, on one sheet with its results, while open
+    /// or leaving. It grows down from the strip and leaves the same way.
     pub(super) fn render_field(
         &mut self,
         window: &mut Window,
@@ -396,30 +422,29 @@ impl Browser {
         let right = super::panes::right_group_width(window) + px(super::panes::TILE_GAP);
         let width = (viewport.width - left - right).max(px(240.));
         let groups = &self.field.groups;
-        let content =
-            results::count(groups) as f32 * ROW_H + groups.len() as f32 * LABEL_H + 2. * PAD;
-        let room = f32::from(viewport.height - theme::STRIP_TOP) - RESULTS_TOP - 12.;
-        let height = content.min(room).min(640.);
+        let leads: f32 = (groups.iter().enumerate())
+            .map(|(n, group)| lead_height(n, group))
+            .sum();
+        let content = results::count(groups) as f32 * ROW_H + leads + 2. * PAD;
+        let room = f32::from(viewport.height - theme::STRIP_TOP) - FIELD_H - 12.;
+        let height = if groups.is_empty() {
+            0.
+        } else {
+            content.min(room).min(640.)
+        };
 
         let input = div()
-            .absolute()
-            .top(px(-14. * (1. - p)))
-            .left_0()
-            .w_full()
-            .h(px(FIELD_H))
-            .opacity(p)
             .flex()
+            .flex_none()
             .items_center()
-            .gap(px(10.))
-            .pl(px(12.))
-            .pr(px(6.))
-            .rounded(px(6.))
-            .bg(t.window_bg)
-            .shadow(floating(t))
+            .gap(px(ART_GAP))
+            .h(px(FIELD_H))
+            .pl(px(PAD + ROW_PAD))
+            .pr(px(PAD + ROW_PAD - (BUTTON - CONTROL_GLYPH) / 2.))
             .text_size(px(14.5))
-            .text_color(t.fg)
-            .when(open, |d| d.occlude())
-            .child(line_icon("search", CONTROL_GLYPH, t.fg2))
+            .child(art_box(
+                line_icon("search", CONTROL_GLYPH, t.fg2).into_any_element(),
+            ))
             .child(
                 self.field
                     .text
@@ -454,9 +479,10 @@ impl Browser {
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .size(px(30.))
+                    .size(px(BUTTON))
                     .rounded(px(5.))
                     .hover(|d| d.bg(t.hover))
+                    .active(|d| d.bg(t.fg.opacity(PRESSED)))
                     .child(
                         line_icon("close", CONTROL_GLYPH, t.fg2)
                             .group_hover("field-close", |d| d.text_color(t.fg)),
@@ -470,39 +496,40 @@ impl Browser {
             );
 
         let mut rows: Vec<AnyElement> = Vec::new();
+        let enter = self.enter_row();
         let mut ix = 0;
-        for group in groups {
-            rows.push(
-                div()
+        for (n, group) in groups.iter().enumerate() {
+            let height = px(lead_height(n, group));
+            if !group.label.is_empty() {
+                let label = div()
                     .flex()
                     .flex_none()
                     .items_end()
-                    .h(px(LABEL_H))
-                    .px(px(10.))
-                    .pb(px(3.))
+                    .h(height)
+                    .pl(px(TEXT_X - PAD))
+                    .pb(px(4.))
                     .text_size(px(12.))
                     .text_color(t.fg2)
-                    .child(group.label.clone())
-                    .into_any_element(),
-            );
+                    .child(group.label.clone());
+                rows.push(label.into_any_element());
+            } else if n > 0 {
+                let rule = div().h(px(1.)).bg(t.line);
+                let lead = div().flex_none().h(height).pt(px(4.)).px(px(ROW_PAD));
+                rows.push(lead.child(rule).into_any_element());
+            }
             for row in &group.rows {
-                rows.push(self.field_row(row, ix, open, cx));
+                rows.push(self.field_row(row, ix, enter == Some(ix), open, cx));
                 ix += 1;
             }
         }
         let results = (!groups.is_empty()).then(|| {
             div()
-                .absolute()
-                .top(px(RESULTS_TOP))
-                .left_0()
-                .w_full()
-                .h(px(height * p))
-                .opacity(p)
+                .relative()
+                .flex_1()
+                .min_h_0()
                 .overflow_hidden()
-                .rounded(px(6.))
-                .bg(t.window_bg)
-                .shadow(floating(t))
-                .when(open, |d| d.occlude())
+                .border_t_1()
+                .border_color(t.line)
                 .child(super::scroll::vertical(
                     div()
                         .id("field-results")
@@ -515,7 +542,6 @@ impl Browser {
                         .flex()
                         .flex_col()
                         .text_size(px(13.5))
-                        .text_color(t.fg)
                         .children(rows),
                     Some(&self.field.results_scroll),
                     t.fg,
@@ -526,11 +552,20 @@ impl Browser {
             .id("field")
             .absolute()
             .left(left)
-            .top(theme::STRIP_TOP)
+            .top(theme::STRIP_TOP - px(14. * (1. - p)))
             .w(width)
-            .h(px(RESULTS_TOP + height))
+            .h(px(FIELD_H + height * p))
+            .flex()
+            .flex_col()
+            .opacity(p)
+            .overflow_hidden()
+            .rounded(px(RADIUS))
+            .bg(t.window_bg)
+            .shadow(floating(t))
+            .text_color(t.fg)
             .when(open, |d| {
-                d.key_context("Field TextInput")
+                d.occlude()
+                    .key_context("Field TextInput")
                     .track_focus(&self.field.focus)
                     .on_key_down(cx.listener(Self::field_key))
                     .on_mouse_down_out(
@@ -546,11 +581,11 @@ impl Browser {
         &self,
         row: &results::Row,
         ix: usize,
+        lit: bool,
         open: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = &self.theme;
-        let hot = self.field.highlight == Some(ix);
         let glyph = |name: &str| line_icon(name, CONTROL_GLYPH, t.fg2).into_any_element();
         // Folders and files look as they do in list rows.
         let theme_art =
@@ -568,34 +603,32 @@ impl Browser {
             Pick::Everywhere(_) => glyph("search"),
             Pick::Command(i) => glyph(COMMANDS[*i].glyph),
         };
+        let bold = HighlightStyle {
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        };
+        let hit = row.hit.clone().map(|at| (at, bold));
+        let title = StyledText::new(row.title.clone()).with_highlights(hit);
+        let ink = t.fg;
         div()
             .id(("field-row", ix))
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(12.))
+            .gap(px(ART_GAP))
             .h(px(ROW_H))
-            .px(px(10.))
-            .rounded(px(5.))
-            .border_1()
-            .border_color(if hot {
-                t.line
-            } else {
-                gpui::transparent_black()
+            .px(px(ROW_PAD))
+            .rounded(px(RADIUS - PAD))
+            .map(|d| {
+                if lit {
+                    d.bg(ink.opacity(LIT))
+                } else {
+                    d.hover(|d| d.bg(t.hover))
+                }
             })
-            .when(hot, |d| d.bg(t.hover))
-            .hover(|d| d.bg(t.hover))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .w(px(ROW_ART_W))
-                    .h(px(ROW_ART_H))
-                    .child(art),
-            )
-            .child(div().flex_1().min_w_0().truncate().child(row.title.clone()))
+            .active(move |d| d.bg(ink.opacity(PRESSED)))
+            .child(art_box(art))
+            .child(div().flex_1().min_w_0().truncate().child(title))
             .child(
                 div()
                     .flex_none()
@@ -611,6 +644,28 @@ impl Browser {
                     )
             })
             .into_any_element()
+    }
+}
+
+/// A row's artwork, centered in the width every row gives it.
+fn art_box(art: AnyElement) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(px(ROW_ART_W))
+        .h(px(ROW_ART_H))
+        .child(art)
+}
+
+/// Height over the rows of the `n`th group: its label, or a hairline that
+/// sets a group without one apart.
+fn lead_height(n: usize, group: &Group) -> f32 {
+    match (group.label.is_empty(), n) {
+        (false, _) => LABEL_H,
+        (true, 0) => 0.,
+        (true, _) => RULE_H,
     }
 }
 

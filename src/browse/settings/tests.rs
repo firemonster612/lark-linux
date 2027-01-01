@@ -1,6 +1,6 @@
+use super::super::view::SortKey;
 use super::*;
 use std::ffi::OsStr;
-use std::slice::from_ref;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// A fresh folder under the temp dir, removed on drop.
@@ -30,6 +30,11 @@ fn non_utf8() -> PathBuf {
     PathBuf::from(OsStr::from_bytes(b"/home/u/caf\xe9"))
 }
 
+fn tag(settings: &mut Settings, path: &Path, tag: Tag) {
+    let tags = settings.tags(path).chain([tag]).collect();
+    settings.store_tags(path.to_path_buf(), tags, Overrides::default());
+}
+
 #[test]
 fn save_and_load_round_trip() {
     let s = Scratch::new();
@@ -46,7 +51,8 @@ fn save_and_load_round_trip() {
     settings.toggle_favorite(&non_utf8());
     settings.set_view(&p("/home/u/Pictures"), View::Columns);
     settings.set_view(&non_utf8(), View::List);
-    settings.toggle_tag(&[p("/home/u/a.pdf"), non_utf8()], Tag::Urgent);
+    tag(&mut settings, &p("/home/u/a.pdf"), Tag::Urgent);
+    tag(&mut settings, &non_utf8(), Tag::Urgent);
     settings.default_view = View::List;
     settings.listing.show_hidden = true;
     settings.listing.folders_first = false;
@@ -67,7 +73,7 @@ fn save_and_load_round_trip() {
     };
     settings.set_shown("menu.rename", true, false);
     settings.set_shown("toolbar.views", false, true);
-    settings.save_search(SavedSearch {
+    let search = SavedSearch {
         label: "Big PDFs".into(),
         dir: non_utf8(),
         criteria: Criteria {
@@ -76,14 +82,19 @@ fn save_and_load_round_trip() {
             tags: [Tag::Work].into(),
             ..Criteria::default()
         },
-    });
-    settings.save(&file).unwrap();
+    };
+    settings.save_search("Big PDFs", search);
+    settings.save(&file, &mut Synced::default()).unwrap();
     settings.scheme = Scheme::KdeGlobals;
-    settings.save(&file).unwrap();
+    settings.save(&file, &mut Synced::default()).unwrap();
 
     assert_eq!(Settings::load(&file), Ok(Some(settings.clone())));
-    let names: Vec<_> = fs::read_dir(file.parent().unwrap()).unwrap().collect();
-    assert_eq!(names.len(), 1, "no temp file left behind");
+    let mut names: Vec<_> = fs::read_dir(file.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["settings.json", "settings.lock"], "no temp file");
     let json = fs::read_to_string(&file).unwrap();
     assert!(json.contains("\"/home/u/Pictures\"") && json.contains("\"columns\""));
     assert!(json.contains("233"), "non-UTF-8 byte saved raw: {json}");
@@ -91,6 +102,117 @@ fn save_and_load_round_trip() {
     assert!(json.contains("\"kde_globals\"") && !json.contains("\"dark\""));
     assert!(json.contains("\"sidebar_width\": 200") && json.contains("\"BreezeDark\""));
     assert!(json.contains("\"menu.rename\": false"));
+}
+
+#[test]
+fn two_windows_keep_each_others_changes() {
+    let s = Scratch::new();
+    let file = s.0.join("settings.json");
+    let window = || {
+        let settings = Settings::load(&file).unwrap().unwrap_or_default();
+        let synced = Synced::of(&settings);
+        (settings, synced)
+    };
+    let (mut a, mut synced_a) = window();
+    a.save(&file, &mut synced_a).unwrap();
+    let (mut b, mut synced_b) = window();
+
+    a.toggle_favorite(&p("/pinned"));
+    a.save(&file, &mut synced_a).unwrap();
+    b.sort.ascending = false;
+    b.save(&file, &mut synced_b).unwrap();
+    // A second save must not take the other window's keys for its own.
+    b.tab_panes = true;
+    b.save(&file, &mut synced_b).unwrap();
+    a.toggle_favorite(&p("/pinned"));
+    a.save(&file, &mut synced_a).unwrap();
+    a.toggle_favorite(&p("/other"));
+    a.save(&file, &mut synced_a).unwrap();
+
+    let saved = Settings::load(&file).unwrap().unwrap();
+    assert_eq!(saved.favorites(), &[p("/other")]);
+    assert!(!saved.sort.ascending && saved.tab_panes);
+}
+
+/// A sort is one choice: half of each window's is a sort nobody picked.
+#[test]
+fn the_later_windows_sort_wins_whole() {
+    let s = Scratch::new();
+    let file = s.0.join("settings.json");
+    let mut first = Settings::default();
+    first.save(&file, &mut Synced::default()).unwrap();
+    let mut later = Settings::load(&file).unwrap().unwrap();
+    let (mut synced, mut synced_later) = (Synced::of(&first), Synced::of(&later));
+
+    first.sort = Sort {
+        key: SortKey::Modified,
+        ascending: false,
+    };
+    first.save(&file, &mut synced).unwrap();
+    later.sort.key = SortKey::Kind;
+    later.save(&file, &mut synced_later).unwrap();
+
+    assert!(Settings::load(&file).unwrap().unwrap().sort == later.sort);
+}
+
+/// Each scrolling setting is a choice of its own, unlike the halves of a sort.
+#[test]
+fn two_windows_change_different_scrolling_settings() {
+    let s = Scratch::new();
+    let file = s.0.join("settings.json");
+    let mut a = Settings::default();
+    a.save(&file, &mut Synced::default()).unwrap();
+    let mut b = Settings::load(&file).unwrap().unwrap();
+    let (mut synced_a, mut synced_b) = (Synced::of(&a), Synced::of(&b));
+
+    a.scrolling.momentum = false;
+    a.save(&file, &mut synced_a).unwrap();
+    b.scrolling.wheel_lines = Some(5);
+    b.save(&file, &mut synced_b).unwrap();
+
+    let saved = Settings::load(&file).unwrap().unwrap().scrolling;
+    assert_eq!((saved.momentum, saved.wheel_lines), (false, Some(5)));
+}
+
+/// Two windows that change the same list each keep their own entries.
+#[test]
+fn two_windows_change_the_same_list() {
+    let s = Scratch::new();
+    let file = s.0.join("settings.json");
+    let window = || {
+        let settings = Settings::load(&file).unwrap().unwrap_or_default();
+        let synced = Synced::of(&settings);
+        (settings, synced)
+    };
+    let (mut first, mut synced) = window();
+    first.remember_views = true;
+    first.toggle_favorite(&p("/old"));
+    first.set_view(&p("/a"), View::List);
+    first.save(&file, &mut synced).unwrap();
+    let ((mut a, mut synced_a), (mut b, mut synced_b)) = (window(), window());
+
+    a.toggle_favorite(&p("/from a"));
+    a.set_view(&p("/a"), View::Columns);
+    a.set_shortcut("find", vec!["f4".into()], &["ctrl-f"]);
+    a.save(&file, &mut synced_a).unwrap();
+    b.toggle_favorite(&p("/old"));
+    b.toggle_favorite(&p("/from b"));
+    b.set_view(&p("/b"), View::List);
+    b.set_shortcut("find", vec!["f7".into()], &["ctrl-f"]);
+    b.set_shortcut("reload", vec!["f6".into()], &["f5"]);
+    b.save(&file, &mut synced_b).unwrap();
+    a.save(&file, &mut synced_a).unwrap();
+
+    let saved = Settings::load(&file).unwrap().unwrap();
+    assert_eq!(saved.favorites(), &[p("/from b"), p("/from a")]);
+    assert_eq!(saved.view(&p("/a")), View::Columns);
+    assert_eq!(saved.view(&p("/b")), View::List);
+    assert_eq!(
+        saved.shortcuts()["find"],
+        ["f7"],
+        "the later change to one key"
+    );
+    assert_eq!(saved.shortcuts()["reload"], ["f6"]);
 }
 
 #[test]
@@ -113,7 +235,7 @@ fn columns_save_per_folder_only_when_views_do() {
 
     settings.set_shortcut("new-folder", vec!["ctrl-alt-n".into()], &["ctrl-shift-n"]);
     settings.reopen_desks = false;
-    settings.save(&file).unwrap();
+    settings.save(&file, &mut Synced::default()).unwrap();
     let loaded = Settings::load(&file).unwrap().unwrap();
     assert_eq!(loaded, settings);
     assert_eq!(loaded.columns(&p("/a")), &owner);
@@ -142,7 +264,9 @@ fn corrupt_file_is_reported_and_kept() {
     let file = s.0.join("settings.json");
     fs::write(&file, "{ not json").unwrap();
     assert!(Settings::load(&file).is_err());
-    assert!(Settings::default().save(&file).is_err());
+    assert!(Settings::default()
+        .save(&file, &mut Synced::default())
+        .is_err());
     assert_eq!(fs::read_to_string(&file).unwrap(), "{ not json");
 }
 
@@ -194,7 +318,7 @@ fn older_translucency_keys_load_as_window_glass() {
         assert!(settings.translucent_window, "{key}");
 
         settings.translucent_window = false;
-        settings.save(&file).unwrap();
+        settings.save(&file, &mut Synced::default()).unwrap();
         let json = fs::read_to_string(&file).unwrap();
         assert!(json.contains(r#""window_glass": false"#));
         assert!(!json.contains(key));
@@ -280,6 +404,25 @@ fn icon_size_stays_in_range() {
 }
 
 #[test]
+fn editing_a_saved_search_keeps_its_place() {
+    let mut settings = Settings::default();
+    let search = |label: &str| SavedSearch {
+        label: label.into(),
+        dir: p("/h"),
+        criteria: Criteria::default(),
+    };
+    for label in ["a", "b", "c"] {
+        settings.save_search(label, search(label));
+    }
+    settings.save_search("b", search("renamed"));
+    let labels: Vec<_> = settings.searches().iter().map(|s| &s.label).collect();
+    assert_eq!(labels, ["a", "renamed", "c"]);
+    settings.remove_search("a");
+    settings.save_search("a", search("a"));
+    assert_eq!(settings.searches().len(), 3, "a removed search comes back");
+}
+
+#[test]
 fn favorites_toggle() {
     let mut settings = Settings::default();
     assert!(settings.toggle_favorite(&p("/a")));
@@ -303,28 +446,22 @@ fn pin_inserts_new_folders_in_place_and_never_duplicates() {
 }
 
 #[test]
-fn tags_toggle_together_and_query_across_folders() {
+fn tagged_lists_paths_across_folders_and_forgets_untagged_ones() {
     let mut settings = Settings::default();
     let (a, b) = (p("/x/a"), p("/y/b"));
-    settings.toggle_tag(from_ref(&a), Tag::Work);
-    assert!(
-        settings.toggle_tag(&[a.clone(), b.clone()], Tag::Work),
-        "mixed adds"
-    );
+    for path in [&a, &b] {
+        tag(&mut settings, path, Tag::Work);
+    }
+    tag(&mut settings, &b, Tag::Ideas);
     assert_eq!(settings.tagged(Tag::Work).collect::<Vec<_>>(), [&*a, &*b]);
-    settings.toggle_tag(from_ref(&b), Tag::Ideas);
     assert_eq!(
         settings.tags(&b).collect::<Vec<_>>(),
         [Tag::Ideas, Tag::Work]
     );
 
-    assert!(
-        !settings.toggle_tag(&[a.clone(), b.clone()], Tag::Work),
-        "all remove"
-    );
+    settings.store_tags(a.clone(), BTreeSet::new(), Overrides::default());
     assert!(!settings.has_tag(&a, Tag::Work));
     assert_eq!(settings.tags.len(), 1, "empty tag sets dropped");
-    assert_eq!(settings.tagged(Tag::Ideas).collect::<Vec<_>>(), [&*b]);
 }
 
 #[test]
@@ -334,7 +471,7 @@ fn moves_carry_descendants_only() {
         ..Settings::default()
     };
     for path in ["/h/a", "/h/a/sub/f.txt", "/h/ab", "/h/b"] {
-        settings.toggle_tag(&[p(path)], Tag::Print);
+        tag(&mut settings, &p(path), Tag::Print);
         settings.set_view(&p(path), View::List);
     }
     settings.toggle_favorite(&p("/h/a/sub"));
@@ -370,9 +507,9 @@ fn swaps_keep_both_items_settings() {
         remember_views: true,
         ..Settings::default()
     };
-    settings.toggle_tag(&[p("/h/a")], Tag::Print);
-    settings.toggle_tag(&[p("/h/a/f.txt")], Tag::Work);
-    settings.toggle_tag(&[p("/h/b")], Tag::Ideas);
+    tag(&mut settings, &p("/h/a"), Tag::Print);
+    tag(&mut settings, &p("/h/a/f.txt"), Tag::Work);
+    tag(&mut settings, &p("/h/b"), Tag::Ideas);
     settings.set_view(&p("/h/a"), View::List);
     settings.set_view(&p("/h/b"), View::Columns);
     settings.toggle_favorite(&p("/h/b"));

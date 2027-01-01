@@ -21,8 +21,8 @@ for file in $(find src -name '*.rs'); do
 done
 
 # No lint suppressions; fix the cause instead.
-if grep -rn '#\[allow(' src >&2; then
-    echo "src has #[allow(...)] suppressions above. Fix the lint instead." >&2
+if grep -rnE '#!?\[(cfg_attr\(.*)?(allow|expect)\(' src >&2; then
+    echo "src has the lint suppressions above. Fix the lint instead." >&2
     status=1
 fi
 scripts/check-banned-calls.sh || status=1

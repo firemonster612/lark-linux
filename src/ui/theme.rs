@@ -1,7 +1,7 @@
 //! The Daylight and Graphite palettes and metrics from `designs/CANOPY-SPEC.md`.
 //! Palettes read from KDE color schemes use the same metrics.
 
-use gpui::{px, rgb, rgba, Hsla, Pixels};
+use gpui::{px, rgb, rgba, Hsla, Pixels, Rgba};
 
 use crate::browse::settings::Scheme;
 
@@ -33,6 +33,11 @@ pub struct Theme {
     /// it, because shadows vanish on dark glass. Transparent in light ones.
     pub edge: Hsla,
     pub error: Hsla,
+    /// Secondary text on the glass. `derived` sets it and `focus`.
+    pub glass_fg2: Hsla,
+    /// Every focus ring: the accent, darkened or lightened until it shows on
+    /// paper and on the glass.
+    pub focus: Hsla,
 }
 
 impl Theme {
@@ -44,7 +49,71 @@ impl Theme {
             (opaque(self.glass_top), opaque(self.glass_bottom))
         }
     }
+
+    /// Sets the colors that follow from the others, the accent among them.
+    fn derived(mut self) -> Self {
+        let glass = self.glass_extremes().map(Into::into);
+        let pole = self.pole();
+        self.glass_fg2 = kde::readable(self.fg2.into(), &glass, pole, 4.5).into();
+        let [a, b, c, d] = glass;
+        let grounds = [a, b, c, d, self.window_bg.into(), self.paper_low.into()];
+        self.focus = kde::readable(self.accent.into(), &grounds, pole, 3.).into();
+        self
+    }
+
+    /// Where a color goes to gain contrast on the glass. The ink of some
+    /// schemes is too pale to reach.
+    fn pole(&self) -> Rgba {
+        rgb(if self.dark { 0xffffff } else { 0 })
+    }
+
+    /// The glass's two ends over a black and over a white wallpaper, under
+    /// the hover fill, which brings them closest to the ink.
+    fn glass_extremes(&self) -> [Hsla; 4] {
+        let (black, white) = (gpui::black(), gpui::white());
+        [
+            black.blend(self.glass_top),
+            black.blend(self.glass_bottom),
+            white.blend(self.glass_top),
+            white.blend(self.glass_bottom),
+        ]
+        .map(|glass| glass.blend(self.hover))
+    }
+
+    /// The label of a button on the glass that replaces something.
+    pub fn glass_error(&self) -> Hsla {
+        let glass = self.glass_extremes().map(Into::into);
+        kde::readable(self.error.into(), &glass, self.pole(), 4.5).into()
+    }
+
+    /// The main action's fill and label: the accent, darkened as far as white
+    /// text needs, or as it is under dark text when it is too light for that.
+    pub fn action(&self) -> (Hsla, Hsla) {
+        let (fill, label) = kde::filled(self.accent.into());
+        (fill.into(), label.into())
+    }
+
+    /// The fill and label of a main action that can't be undone.
+    pub fn danger(&self) -> (Hsla, Hsla) {
+        let (fill, label) = kde::filled(rgb(0xc62f35));
+        (fill.into(), label.into())
+    }
+
+    /// The fill of a control while the mouse holds it down.
+    pub fn pressed(&self) -> Hsla {
+        self.fg.opacity(0.18)
+    }
+
+    /// Secondary text on a selected item's ink tint.
+    pub fn selected_fg2(&self) -> Hsla {
+        let row = self.window_bg.blend(self.fg.opacity(SELECTED));
+        kde::readable(self.fg2.into(), &[row.into()], self.fg.into(), 4.5).into()
+    }
 }
+
+/// How much ink tints a selected item, and one selected in an idle pane.
+pub const SELECTED: f32 = 0.14;
+pub const SELECTED_IDLE: f32 = 0.08;
 
 pub fn daylight() -> Theme {
     Theme {
@@ -69,8 +138,11 @@ pub fn daylight() -> Theme {
         preview_body: rgb(0xf3f5f8).into(),
         popup_border: rgba(0x00000017).into(),
         edge: gpui::transparent_black(),
-        error: rgb(0xe5484d).into(),
+        error: rgb(0xc62f35).into(),
+        glass_fg2: Hsla::default(),
+        focus: Hsla::default(),
     }
+    .derived()
 }
 
 /// Graphite, the built-in dark palette.
@@ -98,8 +170,11 @@ pub fn graphite() -> Theme {
         preview_body: rgb(0x17191e).into(),
         popup_border: rgb(0x363c47).into(),
         edge: rgba(0xecebe82e).into(),
-        error: rgb(0xe5484d).into(),
+        error: rgb(0xff7b7e).into(),
+        glass_fg2: Hsla::default(),
+        focus: Hsla::default(),
     }
+    .derived()
 }
 
 fn for_dark(dark: bool) -> Theme {
@@ -112,29 +187,28 @@ fn for_dark(dark: bool) -> Theme {
 
 /// The palette for `scheme`. A KDE scheme that is missing, or not scanned
 /// yet, falls back to the system's light or dark choice.
-pub fn resolve(scheme: &Scheme, installed: Option<&kde::Installed>, system_dark: bool) -> Theme {
+pub fn resolve(scheme: &Scheme, installed: &kde::Installed, system_dark: bool) -> Theme {
     let kde = match scheme {
-        Scheme::System => installed.filter(|i| i.plasma).and_then(|i| {
-            // A fresh Plasma profile often has no kdeglobals file yet.
-            i.globals.clone().or_else(|| {
-                i.scheme(if system_dark {
+        // A fresh Plasma profile often has no kdeglobals file yet.
+        Scheme::System if installed.plasma => installed.globals.clone().or_else(|| {
+            installed
+                .scheme(if system_dark {
                     "BreezeDark"
                 } else {
                     "BreezeLight"
                 })
                 .map(|s| s.theme.clone())
-            })
         }),
+        Scheme::System => None,
         Scheme::Daylight => Some(daylight()),
         Scheme::Graphite => Some(graphite()),
-        Scheme::KdeGlobals => installed.and_then(|i| i.globals.clone()),
-        Scheme::Kde(id) => installed
-            .and_then(|i| i.scheme(id))
-            .map(|s| s.theme.clone()),
+        Scheme::KdeGlobals => installed.globals.clone(),
+        Scheme::Kde(id) => installed.scheme(id).map(|s| s.theme.clone()),
     };
     let mut theme = kde.unwrap_or_else(|| for_dark(system_dark));
-    if let Some(accent) = installed.and_then(|i| i.accent) {
+    if let Some(accent) = installed.accent {
         theme.accent = rgb(accent).into();
+        theme = theme.derived();
     }
     theme
 }
@@ -188,15 +262,15 @@ mod tests {
                 },
             }],
         };
-        assert!(resolve(&Scheme::System, Some(&installed), false).dark);
+        assert!(resolve(&Scheme::System, &installed, false).dark);
         installed.globals = None;
         assert_eq!(
-            resolve(&Scheme::System, Some(&installed), false).window_bg,
+            resolve(&Scheme::System, &installed, false).window_bg,
             rgb(0xfafafa).into()
         );
         installed.plasma = false;
         assert_eq!(
-            resolve(&Scheme::System, Some(&installed), false).window_bg,
+            resolve(&Scheme::System, &installed, false).window_bg,
             daylight().window_bg
         );
     }
@@ -217,24 +291,74 @@ mod tests {
                 },
             }],
         };
+        let none = kde::Installed::default();
         let bg = |scheme: Scheme, installed, dark| resolve(&scheme, installed, dark).window_bg;
         let night = Scheme::Kde("Night".into());
+        assert_eq!(bg(night.clone(), &installed, false), rgb(0x010203).into());
         assert_eq!(
-            bg(night.clone(), Some(&installed), false),
-            rgb(0x010203).into()
-        );
-        assert_eq!(
-            bg(night, None, true),
+            bg(night, &none, true),
             graphite().window_bg,
-            "not scanned yet"
+            "not installed"
         );
         let gone = Scheme::Kde("Gone".into());
-        assert_eq!(bg(gone, Some(&installed), false), daylight().window_bg);
+        assert_eq!(bg(gone, &installed, false), daylight().window_bg);
         assert_eq!(
-            bg(Scheme::KdeGlobals, Some(&installed), true),
+            bg(Scheme::KdeGlobals, &installed, true),
             graphite().window_bg
         );
-        assert_eq!(bg(Scheme::Daylight, None, true), daylight().window_bg);
+        assert_eq!(bg(Scheme::Daylight, &none, true), daylight().window_bg);
+    }
+
+    #[test]
+    fn labels_stay_readable_on_every_palette_and_accent() {
+        let ratio = |a: Hsla, b: Hsla| kde::contrast(a.into(), b.into());
+        for mut theme in [daylight(), graphite()] {
+            assert!(ratio(theme.error, theme.window_bg) >= 4.5);
+            assert!(ratio(theme.error, theme.paper_low) >= 4.5);
+            let row = theme.window_bg.blend(theme.fg.opacity(SELECTED));
+            assert!(ratio(theme.selected_fg2(), row) >= 4.5);
+            let (fill, label) = theme.danger();
+            assert!(ratio(fill, label) >= 4.5);
+            // Breeze blue, yellow, near black, white, purple and both defaults.
+            for accent in [
+                0x3daee9, 0xf6d32d, 0x101010, 0xffffff, 0x9b6bd6, 0x2f7fd8, 0x4c8dff,
+            ] {
+                theme.accent = rgb(accent).into();
+                let (fill, label) = theme.action();
+                assert!(ratio(fill, label) >= 4.5, "{accent:06x}");
+            }
+        }
+    }
+
+    #[test]
+    fn text_and_rings_show_on_the_glass_over_any_wallpaper() {
+        let ratio = |a: Hsla, b: Hsla| kde::contrast(a.into(), b.into());
+        for palette in [daylight(), graphite()].into_iter().chain(kde::samples()) {
+            let wallpapers = [gpui::black(), gpui::white()];
+            let glass: Vec<Hsla> = wallpapers
+                .iter()
+                .flat_map(|w| [w.blend(palette.glass_top), w.blend(palette.glass_bottom)])
+                .flat_map(|glass| [glass, glass.blend(palette.hover)])
+                .collect();
+            for &glass in &glass {
+                assert!(ratio(palette.glass_fg2, glass) >= 4.5);
+                assert!(ratio(palette.glass_error(), glass) >= 4.5);
+            }
+            for accent in [
+                0x3daee9, 0xf6d32d, 0x101010, 0xffffff, 0x9b6bd6, 0x2f7fd8, 0x4c8dff, 0x808080,
+            ] {
+                let installed = kde::Installed {
+                    accent: Some(accent),
+                    globals: Some(palette.clone()),
+                    ..kde::Installed::default()
+                };
+                let theme = resolve(&Scheme::KdeGlobals, &installed, false);
+                assert_eq!(theme.accent, rgb(accent).into());
+                for &ground in glass.iter().chain([&theme.window_bg, &theme.paper_low]) {
+                    assert!(ratio(theme.focus, ground) >= 3., "{accent:06x}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -258,7 +382,7 @@ mod tests {
             Scheme::Kde("Night".into()),
             Scheme::Kde("Missing".into()),
         ] {
-            let theme = resolve(&scheme, Some(&installed), false);
+            let theme = resolve(&scheme, &installed, false);
             assert_eq!(theme.accent, rgb(0x9b6bd6).into());
         }
     }

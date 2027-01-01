@@ -2,7 +2,7 @@
 //! user and group names, a size count and a checked `chmod`. All of them
 //! block, so they run on workers.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::fs;
 #[cfg(test)]
@@ -54,8 +54,15 @@ pub struct Item {
     pub group: String,
 }
 
+/// Names already looked up, since a selection mostly has one owner.
+#[derive(Default)]
+pub struct Names {
+    users: HashMap<u32, String>,
+    groups: HashMap<u32, String>,
+}
+
 /// Reads `path` itself, not what a link at `path` points to.
-pub fn read_item(path: &Path) -> io::Result<Item> {
+pub fn read_item(path: &Path, names: &mut Names) -> io::Result<Item> {
     let meta = fs::symlink_metadata(path)?;
     let file_type = meta.file_type();
     let kind = if file_type.is_symlink() {
@@ -92,8 +99,16 @@ pub fn read_item(path: &Path) -> io::Result<Item> {
         created: meta.created().ok(),
         link_to_folder: kind == Kind::Link && fs::metadata(path).is_ok_and(|m| m.is_dir()),
         link_target,
-        owner: user_name(meta.uid()),
-        group: group_name(meta.gid()),
+        owner: names
+            .users
+            .entry(meta.uid())
+            .or_insert_with_key(|uid| user_name(*uid))
+            .clone(),
+        group: names
+            .groups
+            .entry(meta.gid())
+            .or_insert_with_key(|gid| group_name(*gid))
+            .clone(),
     })
 }
 
@@ -217,7 +232,7 @@ mod tests {
         let file = dir.join("notes.txt");
         fs::write(&file, "x").unwrap();
         fs::set_permissions(&file, Permissions::from_mode(0o640)).unwrap();
-        let item = read_item(&file).unwrap();
+        let item = read_item(&file, &mut Names::default()).unwrap();
         let change = ModeChange {
             set: 0o004,
             clear: 0o040,
@@ -233,7 +248,7 @@ mod tests {
         let file = dir.join("locked");
         fs::write(&file, "x").unwrap();
         fs::set_permissions(&file, Permissions::from_mode(0o000)).unwrap();
-        let item = read_item(&file).unwrap();
+        let item = read_item(&file, &mut Names::default()).unwrap();
         let change = ModeChange {
             set: 0o600,
             clear: 0,
@@ -251,7 +266,7 @@ mod tests {
         fs::write(&target, "x").unwrap();
         fs::set_permissions(&target, Permissions::from_mode(0o600)).unwrap();
         symlink(&target, &link).unwrap();
-        let item = read_item(&link).unwrap();
+        let item = read_item(&link, &mut Names::default()).unwrap();
         assert_eq!(item.kind, Kind::Link);
         assert_eq!(item.link_target.as_deref(), Some(target.as_path()));
         let change = ModeChange {
@@ -269,7 +284,7 @@ mod tests {
         let file = dir.join("doc");
         let swap = dir.join("swap");
         fs::write(&file, "old").unwrap();
-        let item = read_item(&file).unwrap();
+        let item = read_item(&file, &mut Names::default()).unwrap();
         fs::write(&swap, "new").unwrap();
         fs::set_permissions(&swap, Permissions::from_mode(0o600)).unwrap();
         fs::rename(&swap, &file).unwrap();

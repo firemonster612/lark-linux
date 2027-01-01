@@ -7,11 +7,12 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{actions, prelude::*, Context, Div, Stateful};
+use gpui::{actions, prelude::*, Context, Div, FutureExt, Stateful};
 use lark::ops::{self, Batch, Change, Conflict, Control, MoveSources, Placed, Restored};
 
 mod clipboard;
@@ -95,7 +96,9 @@ const MAX_FAILED: usize = 3;
 
 #[derive(Default)]
 pub(super) struct Ops {
-    pub clip: Option<Clip>,
+    clip: Option<Clip>,
+    /// The paths of a cut `clip`, which every cell of a frame looks up.
+    cut: HashSet<PathBuf>,
     clip_epoch: u64,
     can_paste_system: bool,
     clip_sources: Option<MoveSources>,
@@ -119,6 +122,23 @@ pub(super) struct Ops {
 }
 
 impl Ops {
+    pub(super) fn clip(&self) -> Option<&Clip> {
+        self.clip.as_ref()
+    }
+
+    /// The only way to change `clip`, so `cut` always matches it.
+    fn set_clip(&mut self, clip: Option<Clip>) {
+        self.cut = match &clip {
+            Some(clip) if clip.cut => clip.paths.iter().cloned().collect(),
+            _ => HashSet::new(),
+        };
+        self.clip = clip;
+    }
+
+    pub(super) fn is_cut(&self, path: &Path) -> bool {
+        self.cut.contains(path)
+    }
+
     pub(super) fn running_id(&self) -> Option<u64> {
         self.jobs.iter().next().map(|job| job.id)
     }
@@ -180,12 +200,14 @@ fn insert_undo(stack: &mut Vec<UndoEntry>, entry: UndoEntry) {
     }
 }
 
+/// How often a running transfer's progress is drawn.
+const SAMPLE: Duration = Duration::from_millis(100);
+
 /// Bytes copied so far, shared between a transfer worker and the UI.
 #[derive(Default)]
 struct Progress {
     done: AtomicU64,
     total: AtomicU64,
-    finished: AtomicBool,
 }
 
 impl Browser {
@@ -260,10 +282,11 @@ impl Browser {
         for id in self.pane_ids() {
             self.with_pane(id, |this| this.refresh_pane_after(touched, &pick, cx));
         }
+        self.load_places(cx);
     }
 
     /// Rereads the pane's folder when `touched` includes it, selecting the
-    /// paths in `pick` that it holds, and refreshes columns and the Trash count.
+    /// paths in `pick` that it holds, and refreshes columns.
     fn refresh_pane_after(
         &mut self,
         touched: &[PathBuf],
@@ -271,7 +294,7 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         if self.pane.home_search.is_some() {
-            self.reload(cx);
+            self.reload_folder(None, cx);
         } else if touched.contains(&self.pane.dir) {
             let dir = &self.pane.dir;
             let pick: Vec<PathBuf> = pick
@@ -279,15 +302,11 @@ impl Browser {
                 .filter(|p| p.parent() == Some(dir.as_path()))
                 .cloned()
                 .collect();
-            if pick.is_empty() {
-                self.reload(cx);
-            } else {
-                self.reload_selecting(Pick::Paths(pick), cx);
-            }
+            let pick = (!pick.is_empty()).then_some(Pick::Paths(pick));
+            self.reload_folder(pick, cx);
         } else {
             self.columns.clear();
             self.sync_columns(cx);
-            self.load_places(cx);
         }
     }
 
@@ -306,9 +325,9 @@ impl Browser {
         let text = format!("{} {verb}. Paste with Ctrl+V.", what(&paths));
         self.ops.clip_epoch += 1;
         self.ops.clip_sources = None;
-        self.ops.clip = Some(Clip { paths, cut });
+        self.ops.set_clip(Some(Clip { paths, cut }));
         self.publish_clip(cx);
-        self.show_notice(text, false, cx);
+        self.show_paste_hint(text, cx);
     }
 
     /// Pastes Lark's clip, or files another app copied. On Wayland this reads
@@ -340,6 +359,7 @@ impl Browser {
     }
 
     pub(super) fn paste_into(&mut self, dest: PathBuf, cx: &mut Context<Self>) {
+        self.end_paste_hint(cx);
         let read_system = clipboard::available();
         match self.ops.clip.clone() {
             Some(clip) if !read_system => self.transfer(clip, dest, true, cx),
@@ -402,40 +422,43 @@ impl Browser {
             {
                 return;
             }
-            let worker = {
+            let mut worker = pin!({
                 let progress = progress.clone();
                 cx.background_executor().spawn(async move {
-                    let result = work(&control, &mut |done, total| {
+                    work(&control, &mut |done, total| {
                         progress.done.store(done, Ordering::Relaxed);
                         progress.total.store(total, Ordering::Relaxed);
-                    });
-                    progress.finished.store(true, Ordering::Release);
-                    result
+                    })
                 })
-            };
-            while !progress.finished.load(Ordering::Acquire) {
-                cx.background_executor()
-                    .timer(Duration::from_millis(100))
-                    .await;
+            });
+            let result = loop {
+                let executor = cx.background_executor();
+                if let Ok(result) = worker.as_mut().with_timeout(SAMPLE, executor).await {
+                    break result;
+                }
                 let done = progress.done.load(Ordering::Relaxed);
                 let total = progress.total.load(Ordering::Relaxed);
                 let shown = this.update(cx, |this, cx| {
-                    if let Some(job) = this.ops.jobs.get_mut(id) {
-                        job.sample(std::time::Instant::now(), done, total);
-                        if !job.prompted && job.control.taken().is_some() {
-                            job.prompted = true;
-                            if !this.tabs[this.tab].queue {
-                                this.toggle_queue(cx);
-                            }
-                        }
+                    let on_screen = this.job_on_screen(id);
+                    let Some(job) = this.ops.jobs.get_mut(id) else {
+                        return;
+                    };
+                    if job.sample(std::time::Instant::now(), done, total, on_screen) {
+                        cx.notify();
                     }
-                    cx.notify();
+                    if !job.prompted && job.control.taken().is_some() {
+                        job.prompted = true;
+                        if !this.tabs[this.tab].queue {
+                            this.toggle_queue(cx);
+                        }
+                        cx.notify();
+                    }
                 });
+                // The transfer outlives its window.
                 if shown.is_err() {
-                    break;
+                    break worker.await;
                 }
-            }
-            let result = worker.await;
+            };
             this.update(cx, |this, cx| {
                 this.ops.jobs.finish(id);
                 this.ops.queue_status.clear();
@@ -605,7 +628,6 @@ fn selection_roots(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Keeps changed items out of the retry list and reports them separately.
 /// The folders `batch` changed: `dest` and the parents of every path in it.
 fn touched(batch: &Batch, dest: &Path) -> Vec<PathBuf> {
     let paths = batch
@@ -621,10 +643,9 @@ fn touched(batch: &Batch, dest: &Path) -> Vec<PathBuf> {
 
 /// Drops items put back from the Trash by hand from the undo list.
 fn forget_restored(undo: &mut Vec<UndoEntry>, batch: &Batch) {
+    let restored = batch.done.iter().map(|(from, _)| from.as_path()).collect();
     for entry in undo.iter_mut() {
-        entry
-            .changes
-            .retain_mut(|change| !change.forget_restored(batch));
+        entry.changes.retain(|change| !change.restores(&restored));
     }
     undo.retain(|entry| !entry.changes.is_empty());
 }
@@ -648,16 +669,9 @@ fn failure_text(batch: &Batch, verb: &str, suffix: &str) -> Option<String> {
 /// "photo.jpg" for one path, "3 items" for more.
 pub(super) fn what(paths: &[PathBuf]) -> String {
     match paths {
-        [one] => folder_name(one),
+        [one] => format::file_name(one),
         _ => format::items(paths.len()),
     }
-}
-
-fn folder_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || path.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    )
 }
 
 #[cfg(test)]
@@ -674,16 +688,35 @@ mod tests {
     }
 
     #[test]
+    fn only_a_cut_marks_its_paths_and_a_new_clip_replaces_them() {
+        let mut ops = Ops::default();
+        let clip = |path: &str, cut| {
+            Some(Clip {
+                paths: vec![path.into()],
+                cut,
+            })
+        };
+        let marked = |ops: &Ops| ["/a/x", "/a/y"].map(|p| ops.is_cut(Path::new(p)));
+        ops.set_clip(clip("/a/x", true));
+        assert_eq!(marked(&ops), [true, false]);
+        ops.set_clip(clip("/a/y", true));
+        assert_eq!(marked(&ops), [false, true]);
+        ops.set_clip(clip("/a/y", false));
+        assert_eq!(marked(&ops), [false, false]);
+        ops.set_clip(clip("/a/x", true));
+        ops.set_clip(None);
+        assert_eq!(marked(&ops), [false, false]);
+    }
+
+    #[test]
     fn partial_failures_name_the_first_error() {
         let mut batch = Batch::default();
         batch.done.push(("/a/x".into(), "/b/x".into()));
         assert_eq!(failure_text(&batch, "copy", ""), None);
-        batch.failed.push(ops::Failure {
-            source: "/a/y".into(),
-            error: "Cannot copy /a/y: Permission denied".into(),
-            copy: None,
-            changed: false,
-        });
+        batch.failed.push(ops::Failure::new(
+            Path::new("/a/y"),
+            "Cannot copy /a/y: Permission denied".into(),
+        ));
         assert_eq!(
             failure_text(&batch, "move", " to the Trash").unwrap(),
             "Couldn't move 1 of 2 items to the Trash. Cannot copy /a/y: Permission denied"

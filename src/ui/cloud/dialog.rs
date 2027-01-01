@@ -5,24 +5,93 @@ mod accounts;
 
 use std::sync::Arc;
 
-use gpui::{
-    div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, ElementId, FontWeight,
-    KeyDownEvent, MouseButton, MouseDownEvent, SharedString, Stateful, Window,
-};
+use gpui::{div, prelude::*, px, AnyElement, Context, KeyDownEvent, SharedString, Window};
 
 use super::rclone::{self, Job, Provider, Question};
 use crate::ui::browser::Browser;
-use crate::ui::text_field::{FieldKey, TextField};
-use crate::ui::theme::Theme;
-use crate::ui::widgets::controls::{self as ui, STRONG};
-use crate::ui::widgets::dialog::{self, Modal};
+use crate::ui::text_field::TextField;
+use crate::ui::widgets::controls::{self as ui, Control};
+use crate::ui::widgets::dialog::{self, text_box, Modal, Sheet, TextBox};
 use crate::ui::widgets::{body_text, line_icon};
-
-const SHEET_W: f32 = 500.;
 
 pub(in crate::ui) struct Dialog {
     pub page: Page,
     pub modal: Modal,
+}
+
+impl Dialog {
+    /// Shows `page` and puts the keyboard where it starts.
+    pub fn turn_to(&mut self, page: Page) {
+        if page.starts_typing() {
+            self.modal.focus_first();
+        } else {
+            self.modal.focus_sheet();
+        }
+        self.page = page;
+    }
+}
+
+impl dialog::Dialog for Dialog {
+    const NAME: &'static str = "CloudDialog";
+    const WIDTH: f32 = dialog::FORM;
+
+    fn modal(b: &mut Browser) -> Option<&mut Modal> {
+        b.cloud.dialog.as_mut().map(|d| &mut d.modal)
+    }
+
+    fn text(b: &mut Browser, ix: usize) -> Option<&mut TextField> {
+        match &mut b.cloud.dialog.as_mut()?.page {
+            Page::Form(form) => form.fields.get_mut(ix),
+            Page::Ask(ask) if ask.question.choices.is_empty() => Some(&mut ask.field),
+            _ => None,
+        }
+    }
+
+    fn edited(b: &mut Browser, _: usize, _: &mut Context<Browser>) {
+        match b.cloud.dialog.as_mut().map(|d| &mut d.page) {
+            Some(Page::Form(form)) => form.error = None,
+            Some(Page::Ask(ask)) => ask.error = None,
+            _ => {}
+        }
+    }
+
+    fn submit(b: &mut Browser, _: &mut Window, cx: &mut Context<Browser>) {
+        match b.cloud.dialog.as_ref().map(|d| &d.page) {
+            Some(Page::Form(_)) => b.cloud_submit(cx),
+            Some(Page::Ask(_)) => b.cloud_answer(cx),
+            _ => {}
+        }
+    }
+
+    fn close(b: &mut Browser, _: &mut Window, cx: &mut Context<Browser>) {
+        match b.cloud.dialog.as_ref().map(|d| &d.page) {
+            Some(Page::Working { job, .. }) => job.cancel(),
+            _ => b.close_cloud_dialog(cx),
+        }
+    }
+
+    /// A click outside never drops a setup halfway.
+    fn dismiss(b: &mut Browser, _: &mut Window, cx: &mut Context<Browser>) {
+        let dialog = b.cloud.dialog.as_ref();
+        if dialog.is_some_and(|d| d.page.setup_name().is_none()) {
+            b.close_cloud_dialog(cx);
+        }
+    }
+
+    /// Up and Down pick an answer.
+    fn key(b: &mut Browser, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Browser>) -> bool {
+        let Some(Page::Ask(ask)) = b.cloud.dialog.as_mut().map(|d| &mut d.page) else {
+            return false;
+        };
+        let last = ask.question.choices.len().saturating_sub(1);
+        ask.choice = match e.keystroke.key.as_str() {
+            "up" => ask.choice.saturating_sub(1),
+            "down" => (ask.choice + 1).min(last),
+            _ => return false,
+        };
+        cx.notify();
+        true
+    }
 }
 
 pub(in crate::ui) enum Page {
@@ -63,6 +132,15 @@ impl Page {
         }
     }
 
+    /// Whether the page starts on a text box.
+    pub fn starts_typing(&self) -> bool {
+        match self {
+            Page::Form(_) => true,
+            Page::Ask(ask) => ask.question.choices.is_empty(),
+            _ => false,
+        }
+    }
+
     /// Whether `job` is the step this page waits on.
     pub fn runs(&self, job: &Arc<Job>) -> bool {
         matches!(self, Page::Working { job: j, .. } if Arc::ptr_eq(j, job))
@@ -82,7 +160,7 @@ const NAME: usize = 0;
 const URL: usize = 1;
 const USER: usize = 2;
 const PASSWORD: usize = 3;
-const LABELS: [&str; 4] = ["Name", "Server address", "User name", "Password"];
+const LABELS: [&str; 4] = ["Name", "Address", "User name", "Password"];
 /// rclone's vendor value, its label and an example server address.
 const VENDORS: [(&str, &str, &str); 5] = [
     (
@@ -108,7 +186,6 @@ const VENDORS: [(&str, &str, &str); 5] = [
 pub(in crate::ui) struct Form {
     pub provider: Provider,
     fields: Vec<TextField>,
-    active: usize,
     vendor: usize,
     pub error: Option<String>,
 }
@@ -123,7 +200,6 @@ impl Form {
         Form {
             provider,
             fields,
-            active: NAME,
             vendor: 0,
             error: None,
         }
@@ -223,124 +299,112 @@ impl Browser {
         };
         let dialog = self.cloud.dialog.as_ref()?;
         let t = &self.theme;
-        let focused = dialog.modal.focus.is_focused(window);
-
-        let (title, body, buttons) = match &dialog.page {
-            Page::Accounts { confirm, highlight } => (
-                "Cloud accounts".to_string(),
-                self.accounts_body(confirm.as_deref(), highlight.as_deref(), cx),
-                vec![
-                    button("cloud-refresh", "Refresh", false, t)
+        let sheet = match &dialog.page {
+            Page::Accounts { confirm, highlight } => Sheet::new(dialog::title("Cloud accounts", t))
+                .rows(self.missing_rclone(cx))
+                .row(self.accounts_body(confirm.as_deref(), highlight.as_deref(), cx))
+                .buttons([
+                    ui::button("cloud-refresh", "Refresh", false, true, t)
                         .on_click(cx.listener(|this, _, _, cx| this.load_cloud(cx))),
-                    button("cloud-to-add", "Add account", true, t).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.set_cloud_page(Page::Pick);
-                            cx.notify();
-                        },
-                    )),
-                ],
-            ),
-            Page::Pick => (
-                "Add account".to_string(),
-                self.pick_body(cx),
-                vec![
-                    button("cloud-manage", "Saved accounts", false, t).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.set_cloud_page(Page::Accounts {
-                                confirm: None,
-                                highlight: None,
-                            });
-                            cx.notify();
-                        },
-                    )),
-                ],
-            ),
-            Page::Form(form) => (
-                format!("Add {}", form.provider.label()),
-                self.form_body(form, focused, cx),
-                vec![
-                    button("cloud-back", "Back", false, t).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.set_cloud_page(Page::Pick);
-                            cx.notify();
-                        },
-                    )),
-                    button(
-                        "cloud-submit",
-                        if form.provider.oauth() {
-                            "Sign in with browser"
-                        } else {
-                            "Add account"
-                        },
-                        true,
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.cloud_submit(cx))),
-                ],
-            ),
+                    self.cloud_close("Close", cx),
+                    self.cloud_go("cloud-to-add", "Add account", true, || Page::Pick, cx),
+                ]),
+            Page::Pick => Sheet::new(dialog::title("Add account", t))
+                .rows(self.missing_rclone(cx))
+                .row(self.pick_body(cx))
+                .status("rclone keeps your tokens and passwords.", false, t)
+                .buttons([
+                    self.cloud_go(
+                        "cloud-manage",
+                        "Saved accounts",
+                        false,
+                        accounts::listing,
+                        cx,
+                    ),
+                    self.cloud_close("Cancel", cx),
+                ]),
+            Page::Form(form) => {
+                let label = if form.provider.oauth() {
+                    "Sign in with browser"
+                } else {
+                    "Add account"
+                };
+                Sheet::new(dialog::title(format!("Add {}", form.provider.label()), t))
+                    .rows(self.form_rows(form, &dialog.modal, window, cx))
+                    .buttons([
+                        self.cloud_go("cloud-back", "Back", false, || Page::Pick, cx),
+                        ui::button("cloud-submit", label, true, true, t)
+                            .on_click(cx.listener(|this, _, _, cx| this.cloud_submit(cx))),
+                    ])
+            }
             Page::Working {
                 provider,
                 job,
                 back,
                 ..
-            } => (
-                provider.label().to_string(),
-                self.working_body(*provider, job, matches!(**back, Page::Form(_))),
-                vec![button("cloud-cancel", "Cancel", false, t).on_click({
-                    let job = job.clone();
-                    move |_, _, _| job.cancel()
-                })],
-            ),
-            Page::Ask(ask) => (
-                format!("Set up {}", ask.provider.label()),
-                self.ask_body(ask, focused, cx),
-                vec![
-                    button("cloud-abandon", "Stop setup", false, t)
-                        .on_click(cx.listener(|this, _, _, cx| this.cloud_stop_setup(cx))),
-                    button("cloud-continue", "Continue", true, t)
-                        .on_click(cx.listener(|this, _, _, cx| this.cloud_answer(cx))),
-                ],
-            ),
+            } => {
+                let first = matches!(**back, Page::Form(_));
+                let cancel = job.clone();
+                let link = job.link().map(|link| {
+                    ui::button("cloud-link", "Open sign-in page", true, true, t)
+                        .on_click(move |_, _, cx| cx.open_url(&link))
+                });
+                Sheet::new(dialog::title(format!("Add {}", provider.label()), t))
+                    .row(self.working_body(*provider, first))
+                    .buttons([ui::button("cloud-cancel", "Cancel", false, true, t)
+                        .on_click(move |_, _, _| cancel.cancel())])
+                    .buttons(link)
+            }
+            Page::Ask(ask) => {
+                Sheet::new(dialog::title(format!("Set up {}", ask.provider.label()), t))
+                    .rows(self.ask_rows(ask, &dialog.modal, window, cx))
+                    .buttons([
+                        ui::button("cloud-abandon", "Stop setup", false, true, t)
+                            .on_click(cx.listener(|this, _, _, cx| this.cloud_stop_setup(cx))),
+                        ui::button("cloud-continue", "Continue", true, true, t)
+                            .on_click(cx.listener(|this, _, _, cx| this.cloud_answer(cx))),
+                    ])
+            }
         };
+        Some(sheet.show::<Dialog>(&dialog.modal, p, window, cx, t))
+    }
 
-        let sheet = div()
-            .id("cloud-dialog")
-            .key_context("CloudDialog")
-            .track_focus(&dialog.modal.focus)
-            .flex()
-            .flex_col()
-            .on_key_down(cx.listener(Self::cloud_key))
-            .child(dialog::title(title, t))
-            .child(dialog::body(div().id("cloud-body").child(body), None, t))
-            .child(dialog::actions(None, buttons));
-
-        Some(dialog::frame(
-            &dialog.modal,
-            p,
-            SHEET_W,
-            sheet,
-            cx.listener(|this, _, _, cx| {
-                // A click outside never drops a setup halfway.
-                let busy = this
-                    .cloud
-                    .dialog
-                    .as_ref()
-                    .is_some_and(|d| d.page.setup_name().is_some());
-                if !busy {
-                    this.close_cloud_dialog(cx);
-                }
-            }),
-            window,
-            t,
+    /// A button that turns to another page.
+    fn cloud_go(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        primary: bool,
+        page: fn() -> Page,
+        cx: &mut Context<Self>,
+    ) -> Control {
+        ui::button(id, label, primary, true, &self.theme).on_click(cx.listener(
+            move |this, _, _, cx| {
+                this.set_cloud_page(page());
+                cx.notify();
+            },
         ))
     }
 
-    fn missing_rclone(&self) -> Option<AnyElement> {
-        let missing = matches!(self.cloud.rclone, Some(None));
-        missing.then(|| {
-            ui::note(rclone::NOT_INSTALLED, &self.theme)
-                .text_color(self.theme.error)
-                .pb(px(8.))
+    fn cloud_close(&self, label: &'static str, cx: &mut Context<Self>) -> Control {
+        ui::button("cloud-close", label, false, true, &self.theme)
+            .on_click(cx.listener(|this, _, _, cx| this.close_cloud_dialog(cx)))
+    }
+
+    /// What to do when rclone isn't installed, with a button to look again.
+    fn missing_rclone(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = &self.theme;
+        matches!(self.cloud.rclone, Some(None)).then(|| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(12.))
+                .child(ui::failure(rclone::NOT_INSTALLED, t).flex_1())
+                .child(
+                    ui::button("cloud-recheck", "Check again", false, true, t)
+                        .on_click(cx.listener(|this, _, _, cx| this.load_cloud(cx))),
+                )
                 .into_any_element()
         })
     }
@@ -348,250 +412,127 @@ impl Browser {
     fn pick_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.theme;
         let ready = matches!(self.cloud.rclone, Some(Some(_)));
-        let hover = t.hover;
+        let shown = if ready { 1. } else { ui::DIMMED };
         let rows = Provider::ALL.into_iter().map(|p| {
-            let detail = match p {
-                Provider::Drive => "Sign in with your Google account",
-                Provider::OneDrive => "Personal, Business or SharePoint",
-                Provider::Dropbox => "Sign in with your Dropbox account",
-                Provider::WebDav => "Nextcloud, ownCloud and other servers",
+            let (icon, detail) = match p {
+                Provider::Drive => ("google-drive", "Sign in with your Google account"),
+                Provider::OneDrive => ("onedrive", "Personal, Business or SharePoint"),
+                Provider::Dropbox => ("dropbox", "Sign in with your Dropbox account"),
+                Provider::WebDav => ("server", "Nextcloud, ownCloud and other servers"),
             };
-            div()
-                .id(p.kind())
-                .flex()
-                .items_center()
-                .gap(px(11.))
-                .h(px(48.))
-                .mx(px(-8.))
-                .px(px(8.))
-                .rounded(px(6.))
-                .when(ready, |d| d.hover(move |d| d.bg(hover)))
-                .when(!ready, |d| d.opacity(0.38))
-                .child(line_icon("cloud", 20., t.fg.opacity(0.78)))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(p.label())
-                        .child(div().text_size(px(12.)).text_color(t.fg2).child(detail)),
-                )
+            ui::list_row(p.kind(), ready, t)
+                .why("Needs rclone", t)
+                .text_color(t.fg.opacity(shown))
+                .child(line_icon(icon, 20., t.fg.opacity(0.78 * shown)))
+                .child(ui::two_lines(p.label(), detail, t))
                 .when(ready, |d| {
-                    d.on_click(cx.listener(move |this, _, _, cx| {
-                        let form = Form::new(p, &this.cloud.names());
-                        this.set_cloud_page(Page::Form(form));
-                        cx.notify();
-                    }))
+                    d.child(line_icon("chevron", 16., t.fg2))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let form = Form::new(p, &this.cloud.names());
+                            this.set_cloud_page(Page::Form(form));
+                            cx.notify();
+                        }))
                 })
         });
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .children(self.missing_rclone())
-            .child(ui::note(
-                "rclone signs in and keeps your tokens and passwords. Connected accounts appear in places.",
-                t,
-            ).pb(px(10.)))
-            .children(rows)
-            .when(!ready, |d| {
-                d.child(
-                    div().flex().pt(px(10.)).child(
-                        button("cloud-recheck", "Check again", false, t)
-                            .on_click(cx.listener(|this, _, _, cx| this.load_cloud(cx))),
-                    ),
-                )
-            })
-            .into_any_element()
+        div().flex().flex_col().children(rows).into_any_element()
     }
 
-    fn form_body(&self, form: &Form, focused: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn form_rows(
+        &self,
+        form: &Form,
+        modal: &Modal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let t = &self.theme;
-        let mut body = div().flex().flex_col().gap(px(14.));
-        if form.provider.oauth() {
-            body = body.child(ui::note(
-                format!(
-                    "rclone opens {} in your browser. Sign in there and allow access. Lark never sees your password or token.",
-                    form.provider.label()
-                ),
-                t,
-            ));
-        }
+        let mut rows = Vec::new();
         for (i, field) in form.fields.iter().enumerate() {
             // The type comes first because it sets the address example.
             if i == URL {
-                body = body.child(self.vendor_choice(form.vendor, cx));
+                let vendors = ui::segments(
+                    "cloud-vendor",
+                    VENDORS.iter().enumerate().map(|(i, v)| (i, v.1)),
+                    form.vendor,
+                    cx.listener(|this, vendor: &usize, _, cx| {
+                        if let Some(Dialog {
+                            page: Page::Form(form),
+                            ..
+                        }) = &mut this.cloud.dialog
+                        {
+                            form.vendor = *vendor;
+                            cx.notify();
+                        }
+                    }),
+                    t,
+                );
+                rows.push(ui::row("Server type", div().flex().child(vendors), t));
             }
-            let hint = if i == URL { VENDORS[form.vendor].2 } else { "" };
-            let active = focused && form.active == i;
-            body = body.child(labeled(
-                LABELS[i],
-                self.field_box(i, field, active, i == PASSWORD, hint, cx),
-                t,
-            ));
+            let look = TextBox {
+                placeholder: if i == URL { VENDORS[form.vendor].2 } else { "" },
+                secret: i == PASSWORD,
+                ..TextBox::default()
+            };
+            let input = text_box::<Dialog>(i, field, look, modal, window, cx, t);
+            rows.push(ui::row(LABELS[i], input, t));
         }
-        if form.provider == Provider::WebDav {
-            body = body.child(ui::note(
-                "rclone stores the password in its own settings, obscured.",
-                t,
-            ));
-        }
-        body.children(
-            form.error
-                .as_ref()
-                .map(|e| ui::note(e.clone(), t).text_color(t.error)),
-        )
-        .into_any_element()
-    }
-
-    fn vendor_choice(&self, selected: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = &self.theme;
-        let options = VENDORS.iter().enumerate().map(|(i, (_, label, _))| {
-            ui::segment(("cloud-vendor", i), *label, i == selected, t).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    if let Some(Dialog {
-                        page: Page::Form(form),
-                        ..
-                    }) = &mut this.cloud.dialog
-                    {
-                        form.vendor = i;
-                        cx.notify();
-                    }
-                },
-            ))
-        });
-        labeled(
-            "Server type",
-            div()
-                .flex()
-                .child(ui::segments(t).flex_wrap().children(options)),
-            t,
-        )
-    }
-
-    /// An input box for field `i` of the form or, with `i` of `usize::MAX`,
-    /// the answer to a question. A password shows dots; an empty field shows
-    /// `hint`.
-    fn field_box(
-        &self,
-        i: usize,
-        field: &TextField,
-        focused: bool,
-        masked: bool,
-        hint: &str,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let t = &self.theme;
-        let shown = if masked {
-            let dots = "•".repeat(field.text().chars().count());
-            TextField::at_end(dots).render(t, focused, "", cx, |_: &mut Self| None)
-        } else {
-            field.render(t, focused, hint, cx, |this: &mut Self| this.cloud_field())
-        };
-        ui::input(("cloud-field", i), focused, false, t)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                    if let Some(dialog) = &mut this.cloud.dialog {
-                        window.focus(&dialog.modal.focus);
-                        if let Page::Form(form) = &mut dialog.page {
-                            form.active = i;
-                        }
-                    }
-                    if !masked {
-                        if let Some(f) = this.cloud_field() {
-                            f.mouse_down(e.position.x, e.click_count, e.modifiers.shift);
-                        }
-                    }
-                    cx.notify();
-                }),
+        let note = if form.provider.oauth() {
+            format!(
+                "rclone opens {} in your browser. Sign in there and allow access. Lark never sees your password or token.",
+                form.provider.label()
             )
-            .child(shown)
+        } else {
+            "rclone stores the password in its own settings, obscured.".into()
+        };
+        rows.push(ui::under(ui::note(note, t)));
+        rows.extend(form.error.clone().map(|e| ui::under(ui::failure(e, t))));
+        rows.into_iter()
+            .map(IntoElement::into_any_element)
+            .collect()
     }
 
-    fn working_body(&self, provider: Provider, job: &Arc<Job>, first: bool) -> AnyElement {
-        let t = &self.theme;
-        let (headline, text) = if provider.oauth() && first {
+    fn working_body(&self, provider: Provider, first: bool) -> impl IntoElement {
+        let (title, detail) = if provider.oauth() && first {
             (
                 "Waiting for you to sign in…",
                 format!(
-                    "Your browser should show the {} sign-in page. Sign in and allow access, then come back here.",
+                    "Sign in to {} in your browser and allow access, then come back here.",
                     provider.label()
                 ),
             )
         } else {
             ("Talking to rclone…", "This can take a moment.".to_string())
         };
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(10.))
-            .py(px(24.))
-            .child(line_icon("cloud", 40., t.fg2))
-            .child(
-                div()
-                    .pt(px(4.))
-                    .text_size(px(15.))
-                    .font_weight(STRONG)
-                    .child(body_text("working-title", headline, t)),
-            )
-            .child(div().text_color(t.fg2).text_center().child(body_text(
-                "working-message",
-                text,
-                t,
-            )))
-            .children(job.link().map(|link| {
-                div()
-                    .pt(px(8.))
-                    .child(button("cloud-link", "Open sign-in page", true, t).on_click(
-                        move |_, _, cx| {
-                            cx.open_url(&link);
-                        },
-                    ))
-            }))
-            .into_any_element()
+        ui::empty("cloud", title, detail, &self.theme)
     }
 
-    fn ask_body(&self, ask: &Ask, focused: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn ask_rows(
+        &self,
+        ask: &Ask,
+        modal: &Modal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let t = &self.theme;
         let q = &ask.question;
-        let hover = t.hover;
-        let mut body = div().flex().flex_col().gap(px(2.)).child(
-            div().pb(px(10.)).whitespace_normal().child(body_text(
-                "rclone-help",
-                q.help.clone(),
-                t,
-            )),
-        );
-        if q.choices.is_empty() {
-            body = body.child(self.field_box(usize::MAX, &ask.field, focused, q.password, "", cx));
+        let help = div()
+            .whitespace_normal()
+            .child(body_text("rclone-help", q.help.clone(), t));
+        let answer = if q.choices.is_empty() {
+            let look = TextBox {
+                secret: q.password,
+                invalid: ask.error.is_some(),
+                ..TextBox::default()
+            };
+            text_box::<Dialog>(0, &ask.field, look, modal, window, cx, t).into_any_element()
         } else {
-            body = body.children(q.choices.iter().enumerate().map(|(i, (value, help))| {
+            let choices = q.choices.iter().enumerate().map(|(i, (value, help))| {
                 let on = i == ask.choice;
-                let label: SharedString = if help.is_empty() {
-                    value.clone().into()
-                } else {
-                    help.clone().into()
-                };
-                div()
-                    .id(("cloud-choice", i))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .min_h(px(32.))
-                    .mx(px(-8.))
-                    .px(px(8.))
-                    .py(px(4.))
-                    .rounded(px(6.))
-                    .when(on, |d| d.bg(hover).font_weight(STRONG))
-                    .when(!on, |d| d.hover(move |d| d.bg(hover)))
+                let label: SharedString = if help.is_empty() { value } else { help }.clone().into();
+                ui::list_row(("cloud-choice", i), true, t)
+                    .min_h(px(36.))
                     .child(ui::radio(on, t))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(body_text("choice-label", label, t)),
-                    )
+                    .child(div().flex_1().min_w_0().py(px(4.)).child(label))
+                    .when(on, |d| d.font_weight(ui::STRONG))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(Dialog {
                             page: Page::Ask(ask),
@@ -602,90 +543,17 @@ impl Browser {
                             cx.notify();
                         }
                     }))
-            }));
-        }
-        body.children(
+            });
+            div().flex().flex_col().children(choices).into_any_element()
+        };
+        let mut rows = vec![help.into_any_element(), answer];
+        rows.extend(
             ask.error
-                .as_ref()
-                .map(|e| ui::note(e.clone(), t).text_color(t.error).pt(px(8.))),
-        )
-        .into_any_element()
+                .clone()
+                .map(|e| ui::failure(e, t).into_any_element()),
+        );
+        rows
     }
-
-    /// The text field keys go to, if the page has one.
-    fn cloud_field(&mut self) -> Option<&mut TextField> {
-        match &mut self.cloud.dialog.as_mut()?.page {
-            Page::Form(form) => form.fields.get_mut(form.active),
-            Page::Ask(ask) if ask.question.choices.is_empty() => Some(&mut ask.field),
-            _ => None,
-        }
-    }
-
-    /// Escape closes; Tab moves between fields; Up and Down pick a choice;
-    /// Enter submits; anything else goes to the focused field.
-    fn cloud_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        cx.stop_propagation();
-        let key = &e.keystroke;
-        let Some(dialog) = &mut self.cloud.dialog else {
-            return;
-        };
-        match (&mut dialog.page, key.key.as_str()) {
-            (Page::Working { job, .. }, "escape") => return job.cancel(),
-            (_, "escape") => return self.close_cloud_dialog(cx),
-            (Page::Form(form), "tab") => {
-                let n = form.fields.len();
-                form.active = if key.modifiers.shift {
-                    (form.active + n - 1) % n
-                } else {
-                    (form.active + 1) % n
-                };
-                return cx.notify();
-            }
-            (Page::Form(_), "enter") => return self.cloud_submit(cx),
-            (Page::Ask(_), "enter") => return self.cloud_answer(cx),
-            (Page::Ask(ask), "up" | "down") if !ask.question.choices.is_empty() => {
-                let last = ask.question.choices.len() - 1;
-                ask.choice = if key.key == "up" {
-                    ask.choice.saturating_sub(1)
-                } else {
-                    (ask.choice + 1).min(last)
-                };
-                return cx.notify();
-            }
-            _ => {}
-        }
-        let paste = || cx.read_from_clipboard().and_then(|c| c.text());
-        let masked = matches!(&dialog.page, Page::Form(f) if f.active == PASSWORD)
-            || matches!(&dialog.page, Page::Ask(a) if a.question.password);
-        let Some(field) = self.cloud_field() else {
-            return;
-        };
-        match field.key(key, paste) {
-            // A password is never copied out.
-            FieldKey::Copied(text) if !masked => {
-                cx.write_to_clipboard(ClipboardItem::new_string(text))
-            }
-            _ => {}
-        }
-        cx.notify();
-    }
-}
-
-fn labeled(label: &'static str, control: impl IntoElement, t: &Theme) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .child(ui::field_label(label, t))
-        .child(control)
-}
-
-fn button(
-    id: impl Into<ElementId>,
-    label: &'static str,
-    primary: bool,
-    t: &Theme,
-) -> Stateful<Div> {
-    ui::button(id, label, primary, true, t)
 }
 
 #[cfg(test)]
@@ -715,7 +583,6 @@ mod tests {
             help: "Pick".into(),
             default: "b".into(),
             choices: vec![("a".into(), "A".into()), ("b".into(), "B".into())],
-            exclusive: true,
             password: false,
             error: None,
         };

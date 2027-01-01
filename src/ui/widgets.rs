@@ -2,11 +2,13 @@
 //! artwork that stands for a file, and the parts the icons, list and columns
 //! views share: names cut to fit, row frames and how a mark looks. Glyph
 //! buttons come from `icon_button`, places and Settings sections from
-//! `nav_row`. Dialogs open in `dialog`'s frame and build from `controls`.
+//! `nav_row`, short worded buttons from `text_button`. Dialogs open in `dialog`'s frame and build from `controls`.
+
+use std::sync::Arc;
 
 use gpui::{
     div, img, point, prelude::*, px, svg, AnyElement, BoxShadow, Context, Div, ElementId,
-    FontWeight, Hsla, ObjectFit, Pixels, SharedString, Stateful, Svg, TextRun, Window,
+    FontWeight, Hsla, LineLayout, ObjectFit, Pixels, SharedString, Stateful, Svg, TextRun, Window,
 };
 
 use crate::assets;
@@ -23,6 +25,7 @@ pub(super) mod controls;
 pub(super) mod dialog;
 pub(super) mod icon_button;
 pub(super) mod nav_row;
+pub(super) mod text_button;
 
 /// The glyph size of window and tile controls, the size icon themes draw
 /// their small action icons for.
@@ -36,71 +39,26 @@ pub fn line_icon(name: &str, size: f32, color: Hsla) -> Svg {
         .text_color(color)
 }
 
-/// How an entry's artwork is drawn.
-#[derive(Clone, Copy, PartialEq)]
-pub enum ArtStyle {
-    /// Icons view: rounded photo thumbnails with a soft edge.
-    Large,
-    /// List and columns rows: plain, small.
-    Small,
-}
-
 impl Browser {
     /// The thumbnail when one is ready, otherwise folder or page artwork,
-    /// fitted in a `size` square.
-    pub(super) fn entry_art(&self, e: &Entry, size: f32, style: ArtStyle) -> AnyElement {
-        if let Some(thumb) = self.thumbs.get(&e.path, e.modified) {
-            let (w, h, fit_mode) = match style {
-                ArtStyle::Small => {
-                    let (w, h) = fit(thumb.width, thumb.height, size);
-                    (w, h, ObjectFit::Fill)
-                }
-                // Cropped to 3:2, or square when the picture nearly is, like
-                // an album cover.
-                ArtStyle::Large => {
-                    let ratio = thumb.width as f32 / thumb.height.max(1) as f32;
-                    let h = if (0.9..=1.1).contains(&ratio) {
-                        size
-                    } else {
-                        (size * 2. / 3.).round()
-                    };
-                    (size, h, ObjectFit::Cover)
-                }
-            };
-            let radius = if style == ArtStyle::Large { 10. } else { 0. };
-            // Thumbnails go in the per-folder cache, freed on navigation.
-            let picture = div().image_cache(self.image_cache.clone()).child(
+    /// fitted in a `size` square without a frame.
+    pub(super) fn entry_art(&self, e: &Entry, size: f32) -> AnyElement {
+        let Some(thumb) = self.thumbs.get(&e.path, e.modified) else {
+            return img(self.art_source(e, size))
+                .size(px(size))
+                .flex_none()
+                .into_any_element();
+        };
+        let (w, h) = fit(thumb.width, thumb.height, size);
+        // Thumbnails go in the per-folder cache, freed on navigation.
+        div()
+            .image_cache(self.image_cache.clone())
+            .child(
                 img(thumb.png.clone())
                     .w(px(w))
                     .h(px(h))
-                    .rounded(px(radius))
-                    .object_fit(fit_mode),
-            );
-            if style == ArtStyle::Small {
-                return picture.into_any_element();
-            }
-            let frame = div()
-                .relative()
-                .rounded(px(radius))
-                .shadow(thumb_shadow())
-                .child(picture)
-                .when(lark::media::is_video(&e.path), |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .right(px(6.))
-                            .bottom(px(6.))
-                            .p(px(4.))
-                            .rounded(px(6.))
-                            .bg(gpui::hsla(0., 0., 0., 0.55))
-                            .child(line_icon("play", 8., gpui::white())),
-                    )
-                });
-            return frame.into_any_element();
-        }
-        img(self.art_source(e, size))
-            .size(px(size))
-            .flex_none()
+                    .object_fit(ObjectFit::Fill),
+            )
             .into_any_element()
     }
 
@@ -121,7 +79,8 @@ pub const FACT_SIZE: f32 = 12.;
 /// Artwork box in list and column rows.
 pub const ROW_ART_W: f32 = 30.;
 pub const ROW_ART_H: f32 = 26.;
-const ROW_R: f32 = 6.;
+/// Corner radius of a selected item's plate, in every view.
+pub const PLATE_R: f32 = 6.;
 /// Tag dots before a name: their size and the gap between them.
 const DOT: f32 = 8.;
 const DOT_GAP: f32 = 3.;
@@ -151,32 +110,43 @@ impl Mark {
         }
     }
 
-    /// The fill of a selected row or name chip: a soft tint of the ink
-    /// under ordinary text, fainter when idle.
+    /// The plate behind a selected item: a soft tint of the ink under
+    /// ordinary text, fainter when idle.
     pub fn fill(self, t: &theme::Theme) -> Option<Hsla> {
         match self {
-            Mark::Selected => Some(t.fg.opacity(0.16)),
-            Mark::Idle => Some(t.fg.opacity(0.09)),
+            Mark::Selected => Some(t.fg.opacity(theme::SELECTED)),
+            Mark::Idle => Some(t.fg.opacity(theme::SELECTED_IDLE)),
             Mark::None | Mark::Focus => None,
         }
     }
 
-    /// The weight of a name: heavier while selected in the active pane.
+    /// The weight of a name: heavier while selected, which tells an idle
+    /// plate from a hovered item.
     pub fn weight(self) -> FontWeight {
-        if self == Mark::Selected {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::NORMAL
+        match self {
+            Mark::Selected | Mark::Idle => FontWeight::SEMIBOLD,
+            Mark::None | Mark::Focus => FontWeight::NORMAL,
         }
     }
+}
 
-    /// A selected thumbnail's outline: ink, or pencil when idle.
-    pub fn ink(self, t: &theme::Theme) -> Option<Hsla> {
-        match self {
-            Mark::Selected => Some(t.fg),
-            Mark::Idle => Some(t.fg2),
-            Mark::None | Mark::Focus => None,
-        }
+/// The focus ring around the keyboard lead, inside its item's edge.
+pub(super) fn lead_ring(t: &theme::Theme) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(px(PLATE_R))
+        .border_2()
+        .border_color(t.focus)
+}
+
+/// How strongly an item's artwork and words show: an item that was cut waits
+/// faded, on a plate as strong as any other.
+pub(super) fn strength(cut: bool) -> f32 {
+    if cut {
+        0.45
+    } else {
+        1.
     }
 }
 
@@ -198,23 +168,14 @@ pub(super) fn item_row(
         .items_center()
         .w_full()
         .h_full()
-        .rounded(px(ROW_R))
+        .rounded(px(PLATE_R))
         .whitespace_nowrap()
         .text_color(t.fg)
         .map(|d| match mark.fill(t) {
             Some(fill) => d.bg(fill),
             None => d.group_hover("item", move |s| s.bg(hover)),
         })
-        .when(mark == Mark::Focus, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(px(ROW_R))
-                    .border_2()
-                    .border_color(t.accent),
-            )
-        });
+        .when(mark == Mark::Focus, |d| d.child(lead_ring(t)));
     div()
         .id(id)
         .group("item")
@@ -227,7 +188,7 @@ pub(super) fn item_row(
 
 impl Browser {
     /// An entry's artwork fitted to `max_w` by `max_h`, with the size of its
-    /// box. A thumbnail is a print with a thin shadow and barely rounded
+    /// box. A thumbnail is a print with a thin shadow and slightly rounded
     /// corners. An icon fills a square box and casts no shadow.
     pub(super) fn item_art(&self, e: &Entry, max_w: f32, max_h: f32) -> (AnyElement, f32, f32) {
         let Some(thumb) = self.thumbs.get(&e.path, e.modified) else {
@@ -238,18 +199,19 @@ impl Browser {
         let ratio = thumb.width.max(1) as f32 / thumb.height.max(1) as f32;
         let w = max_w.min(max_h * ratio).round();
         let h = max_h.min(max_w / ratio).round();
+        let radius = px(if w >= 64. { 4. } else { 2. });
         // Thumbnails go in the per-folder cache, freed on navigation.
         let print = div()
             .image_cache(self.image_cache.clone())
             .relative()
             .flex_none()
             .size_full()
-            .rounded(px(2.))
+            .rounded(radius)
             .shadow(thumb_shadow())
             .child(
                 img(thumb.png.clone())
                     .size_full()
-                    .rounded(px(2.))
+                    .rounded(radius)
                     .object_fit(ObjectFit::Cover),
             )
             .when(w >= 64. && lark::media::is_video(&e.path), |d| {
@@ -312,8 +274,8 @@ impl Browser {
     }
 }
 
-/// The width of `text` drawn in the window font at `size` and `weight`.
-pub(super) fn text_width(window: &Window, text: &str, size: f32, weight: FontWeight) -> Pixels {
+/// `text` laid out in the window font at `size` and `weight`.
+fn layout(window: &Window, text: &str, size: f32, weight: FontWeight) -> Arc<LineLayout> {
     let run = TextRun {
         len: text.len(),
         font: gpui::Font {
@@ -328,7 +290,11 @@ pub(super) fn text_width(window: &Window, text: &str, size: f32, weight: FontWei
     window
         .text_system()
         .layout_line(text, px(size), &[run], None)
-        .width
+}
+
+/// The width of `text` drawn in the window font at `size` and `weight`.
+pub(super) fn text_width(window: &Window, text: &str, size: f32, weight: FontWeight) -> Pixels {
+    layout(window, text, size, weight).width
 }
 
 /// `name` as it fits in `room` px at the name size and `weight`: whole, or
@@ -341,24 +307,42 @@ pub(super) fn fit_name(
     room: f32,
     weight: FontWeight,
 ) -> SharedString {
-    let width = |text: &str| text_width(window, text, NAME_SIZE, weight);
     let room = px(room.max(0.));
-    if width(name) <= room {
+    let whole = layout(window, name, NAME_SIZE, weight);
+    if whole.width <= room {
         return name.to_string().into();
     }
-    let (stem, tail) = split_extension(name, is_dir);
-    let stem: Vec<char> = stem.chars().collect();
-    let mut lo = 0;
-    let mut hi = stem.len().saturating_sub(1);
+    let cut = Cut::new(name, is_dir);
+    let width = |text: &str| text_width(window, text, NAME_SIZE, weight);
+    // Laying text out is the slow part, so the whole name's glyphs give the
+    // first guess. Kerning and right-to-left text make it inexact.
+    let ellipsis = width("…");
+    let estimate = |keep| {
+        let (head, tail) = cut.ends(keep);
+        whole.x_for_index(head) + ellipsis + whole.width - whole.x_for_index(tail)
+    };
+    let longest = cut.chars().saturating_sub(1);
+    let guess = last_fitting(longest, longest / 2, |keep| estimate(keep) <= room);
+    let keep = last_fitting(longest, guess, |keep| width(&cut.text(keep)) <= room);
+    cut.text(keep).into()
+}
+
+/// The largest number up to `max` that `fits`, or 0 when none does. Tries
+/// `guess` and the number after it first, so a right guess takes two tries.
+fn last_fitting(max: usize, guess: usize, fits: impl Fn(usize) -> bool) -> usize {
+    let (mut lo, mut hi) = (0, max);
+    let mut first = [guess, guess + 1].into_iter();
     while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        if width(&middle_cut(&stem, tail, mid)) <= room {
-            lo = mid;
+        let next = first
+            .find(|n| (lo + 1..=hi).contains(n))
+            .unwrap_or_else(|| (lo + hi).div_ceil(2));
+        if fits(next) {
+            lo = next;
         } else {
-            hi = mid - 1;
+            hi = next - 1;
         }
     }
-    middle_cut(&stem, tail, lo).into()
+    lo
 }
 
 /// `name` split before an extension of up to 12 bytes. Folders keep their
@@ -370,14 +354,43 @@ fn split_extension(name: &str, is_dir: bool) -> (&str, &str) {
     }
 }
 
-/// `keep` characters of `stem`, 60% from its start and 40% from its end,
-/// joined by an ellipsis and followed by `tail`.
-fn middle_cut(stem: &[char], tail: &str, keep: usize) -> String {
-    let head = (keep * 3).div_ceil(5).min(stem.len());
-    let end = (keep * 2 / 5).min(stem.len() - head);
-    let start: String = stem[..head].iter().collect();
-    let finish: String = stem[stem.len() - end..].iter().collect();
-    format!("{}…{}{tail}", start.trim_end(), finish.trim_start())
+/// A name to cut in the middle of its stem.
+struct Cut<'a> {
+    name: &'a str,
+    /// Where each character of the stem starts, then where the stem ends.
+    starts: Vec<usize>,
+}
+
+impl<'a> Cut<'a> {
+    fn new(name: &'a str, is_dir: bool) -> Self {
+        let (stem, _) = split_extension(name, is_dir);
+        let starts = stem.char_indices().map(|(i, _)| i).chain([stem.len()]);
+        Cut {
+            name,
+            starts: starts.collect(),
+        }
+    }
+
+    fn chars(&self) -> usize {
+        self.starts.len() - 1
+    }
+
+    /// Where the name stops and where it goes on, in bytes, with `keep`
+    /// characters of the stem left: 60% from its start and 40% from its end,
+    /// without spaces at the cut.
+    fn ends(&self, keep: usize) -> (usize, usize) {
+        let head = (keep * 3).div_ceil(5).min(self.chars());
+        let end = (keep * 2 / 5).min(self.chars() - head);
+        let start = self.name[..self.starts[head]].trim_end();
+        let from = self.starts[self.chars() - end];
+        let stem = self.starts[self.chars()];
+        (start.len(), stem - self.name[from..stem].trim_start().len())
+    }
+
+    fn text(&self, keep: usize) -> String {
+        let (head, tail) = self.ends(keep);
+        format!("{}…{}", &self.name[..head], &self.name[tail..])
+    }
 }
 
 /// Size of a `w`x`h` picture scaled to fit a `bound` square.
@@ -466,11 +479,31 @@ mod tests {
 
     #[test]
     fn middle_cut_keeps_the_extension() {
-        let (stem, tail) = split_extension("Screenshot 2026-12-09 at 10.42.png", false);
-        assert_eq!(tail, ".png");
-        let stem: Vec<char> = stem.chars().collect();
-        assert_eq!(middle_cut(&stem, tail, 15), "Screensho…10.42.png");
-        assert_eq!(middle_cut(&stem, tail, 0), "….png");
+        let cut = Cut::new("Screenshot 2026-12-09 at 10.42.png", false);
+        assert_eq!(cut.text(15), "Screensho…10.42.png");
+        assert_eq!(cut.text(0), "….png");
+        // The cut drops the spaces beside it.
+        assert_eq!(Cut::new("Año nuevo.txt", false).text(7), "Año n…vo.txt");
+        assert_eq!(Cut::new("Año nuevo.txt", false).text(6), "Año…vo.txt");
+    }
+
+    #[test]
+    fn any_guess_finds_the_longest_fit_and_a_right_one_takes_two_tries() {
+        for max in 0..12 {
+            for longest in 0..=max {
+                for guess in 0..=max {
+                    let tries = std::cell::Cell::new(0);
+                    let found = last_fitting(max, guess, |n| {
+                        tries.set(tries.get() + 1);
+                        n <= longest
+                    });
+                    assert_eq!(found, longest, "up to {max} from {guess}");
+                    if guess == longest {
+                        assert!(tries.get() <= 2, "{max} {guess}: {}", tries.get());
+                    }
+                }
+            }
+        }
     }
 
     #[test]

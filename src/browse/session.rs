@@ -9,13 +9,13 @@
 //! last one closed is kept for next time.
 
 use std::fs;
-use std::io::{self, Write};
-use std::os::fd::AsRawFd;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use super::settings::DiskPath;
+use super::shared_file::{lock_at, replace_json};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -115,23 +115,19 @@ pub fn running(pid: u32) -> bool {
 }
 
 impl WindowState {
-    /// The window with each folder that is gone replaced by its nearest
-    /// existing parent. Desks without tiles are dropped.
-    pub fn resolved(mut self) -> Self {
+    /// The window with only desks that can be shown, each with one or two tiles.
+    pub fn usable(mut self) -> Self {
         self.desks.retain(|d| !d.tiles.is_empty());
         for desk in &mut self.desks {
             desk.tiles.truncate(2);
             desk.active = desk.active.min(desk.tiles.len() - 1);
-            for tile in &mut desk.tiles {
-                tile.dir = existing_ancestor(&tile.dir);
-            }
         }
         self.current = self.current.min(self.desks.len().saturating_sub(1));
         self
     }
 }
 
-/// `dir`, or its nearest parent that is still a folder. Tag and Recent
+/// Blocking. `dir`, or its nearest parent that is still a folder. Tag and Recent
 /// locations hold a NUL byte, so they never exist on disk and stay as they
 /// are.
 pub fn existing_ancestor(dir: &Path) -> PathBuf {
@@ -191,33 +187,18 @@ pub fn close(file: &Path, window: WindowState, alive: impl Fn(u32) -> bool) -> R
 }
 
 /// Reads, changes and atomically replaces the session under a lock shared
-/// with other Lark processes. An unreadable session counts as empty.
+/// with other Lark processes. An unreadable session counts as empty. Writes
+/// nothing when nothing changed.
 fn update(file: &Path, change: impl FnOnce(&mut Session)) -> Result<(), String> {
     let fail = |e: io::Error| format!("Cannot save desks to {}: {e}", file.display());
-    let dir = file.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(dir).map_err(fail)?;
-    let lock = fs::File::create(file.with_extension("lock")).map_err(fail)?;
-    // SAFETY: `lock` is an open file for the whole call; the lock is
-    // released when it closes.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(fail(io::Error::last_os_error()));
-    }
-    let mut session = load(file);
+    let _lock = lock_at(&file.with_extension("lock")).map_err(fail)?;
+    let saved = load(file);
+    let mut session = saved.clone();
     change(&mut session);
-    let mut tmp = file.as_os_str().to_owned();
-    tmp.push(format!(".tmp-{}", std::process::id()));
-    let tmp = PathBuf::from(tmp);
-    let write = || -> io::Result<()> {
-        let mut out = fs::File::create(&tmp)?;
-        out.write_all(&serde_json::to_vec_pretty(&session)?)?;
-        out.sync_all()?;
-        fs::rename(&tmp, file)?;
-        fs::File::open(dir)?.sync_all()
-    };
-    write().map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        fail(e)
-    })
+    if session == saved {
+        return Ok(());
+    }
+    replace_json(file, &session).map_err(fail)
 }
 
 /// Blocking. The saved session, or an empty one when there is none or it
@@ -346,10 +327,9 @@ mod tests {
         let claimed = claim(&file, 2, true, |_| false);
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].desks, desks, "saved as it was");
-        let restored = claimed[0].clone().resolved();
-        assert_eq!(restored.desks[1].tiles[1].dir, root, "nearest parent");
-        assert_eq!(restored.desks[0].tiles[0].dir, kept);
-        assert_eq!(restored.current, 1);
+        assert_eq!(claimed[0].clone().usable(), claimed[0]);
+        assert_eq!(existing_ancestor(&gone), root, "nearest parent");
+        assert_eq!(existing_ancestor(&kept), kept);
         assert_eq!(load(&file).windows[0].owner, 2, "now ours");
         fs::remove_dir_all(&root).unwrap();
     }
@@ -395,7 +375,7 @@ mod tests {
             current: 4,
             geometry: None,
         };
-        assert!(empty.resolved().desks.is_empty());
+        assert!(empty.usable().desks.is_empty());
         let virtual_dir = crate::browse::tagged::location(crate::browse::settings::Tag::Work);
         assert_eq!(existing_ancestor(&virtual_dir), virtual_dir);
         fs::remove_dir_all(&root).unwrap();

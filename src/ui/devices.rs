@@ -2,7 +2,7 @@
 mod connect;
 mod mtp;
 
-use super::{browser::Browser, drag::DraggedFiles, widgets::tip};
+use super::{browser::Browser, drag::DraggedFiles, preferences::controls::DEVICES, widgets::tip};
 use crate::browse::{
     pane::Pick,
     places::{self, Place},
@@ -66,12 +66,15 @@ impl Browser {
             (true, mtp::list),
         ] {
             cx.spawn(async move |this, cx| loop {
-                let devices = cx.background_executor().spawn(async move { list() }).await;
-                if this
-                    .update(cx, |this, cx| this.set_devices(is_usb, devices, cx))
-                    .is_err()
-                {
+                let Ok(shown) = this.update(cx, |this, _| {
+                    this.saved.settings.shows(DEVICES.id, DEVICES.on)
+                }) else {
                     break;
+                };
+                if shown {
+                    let devices = cx.background_executor().spawn(async move { list() }).await;
+                    this.update(cx, |this, cx| this.set_devices(is_usb, devices, cx))
+                        .ok();
                 }
                 cx.background_executor().timer(Duration::from_secs(8)).await;
             })

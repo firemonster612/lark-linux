@@ -1,17 +1,12 @@
 //! GVFS owns each MTP mount. KIOFuse instead exposes all KIO locations
 //! under one session mount, which must never be ejected for a single phone.
 use super::{Device, Link};
-use anyhow::{bail, Context, Result};
+use crate::ui::network::desktop;
+use anyhow::{bail, Context, Error, Result};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use zbus::blocking::{Connection, Proxy};
 
 fn run(program: &str, args: &[&str]) -> Result<String> {
-    let output = Command::new(program)
-        .args(args)
-        .env("LC_ALL", "C.UTF-8")
-        .stdin(Stdio::null())
-        .output()?;
+    let output = desktop::run(program, args)?;
     if !output.status.success() {
         bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
     }
@@ -113,8 +108,10 @@ pub(super) fn open(name: &str, preferred: Link) -> Result<(PathBuf, Link)> {
         name,
         preferred,
         |link| match link {
-            Link::Gvfs(uri) => mount(uri),
-            Link::Kio(uri) => kio_mount(uri),
+            Link::Gvfs(uri) => desktop::gvfs(uri, &desktop::run).map_err(Error::msg),
+            Link::Kio(uri) => desktop::kiofuse(uri, &desktop::mount_url)
+                .context("KIOFuse is not installed")?
+                .map_err(Error::msg),
             Link::Connect(_) => unreachable!(),
         },
         |link| match link {
@@ -146,43 +143,6 @@ fn open_with(
     mount(&alternative)
         .map(|path| (path, alternative))
         .with_context(|| format!("{first}"))
-}
-
-fn local_path(info: &str) -> Option<PathBuf> {
-    info.lines()
-        .find_map(|l| l.strip_prefix("local path: "))
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-}
-
-pub(super) fn mount(uri: &str) -> Result<PathBuf> {
-    // gio mount fails for already mounted volumes. Ask GVFS for the exact
-    // FUSE path, including any escaping or disambiguation it chose.
-    let result = run("gio", &["mount", uri]);
-    let info = run("gio", &["info", "-a", "standard::name", uri]).unwrap_or_default();
-    if let Some(path) = local_path(&info).filter(|p| p.is_dir()) {
-        return Ok(path);
-    }
-    result?;
-    bail!("GVFS has no local folder for this phone. Check that gvfsd-fuse is running")
-}
-
-pub(super) fn kio_mount(uri: &str) -> Result<PathBuf> {
-    let bus = Connection::session()?;
-    let kio = Proxy::new(
-        &bus,
-        "org.kde.KIOFuse",
-        "/org/kde/KIOFuse",
-        "org.kde.KIOFuse.VFS",
-    )?;
-    let path: String = kio
-        .call("mountUrl", &(uri,))
-        .context("Could not open the phone through KIOFuse")?;
-    let path = PathBuf::from(path);
-    if !path.is_absolute() || !path.is_dir() {
-        bail!("KIOFuse returned no accessible folder");
-    }
-    Ok(path)
 }
 
 pub(super) fn eject(uri: &str) -> Result<()> {
@@ -236,17 +196,7 @@ mod tests {
         assert_eq!(phones[1].link, Link::Gvfs("mtp://[usb:001,005]".into()));
     }
     #[test]
-    fn fuse_paths_and_kio_device_names() {
-        for p in [
-            "/run/user/1000/gvfs/mtp:host=Pixel_2",
-            "/home/tb/.local/share/gvfs/mtp:host=My Phone",
-        ] {
-            assert_eq!(
-                local_path(&format!("uri: mtp://x/\nlocal path: {p}\n")),
-                Some(PathBuf::from(p))
-            );
-        }
-        assert_eq!(local_path("local path: ../x"), None);
+    fn kio_device_names() {
         let phones = kio_devices(".\n..\nMy #1\n\n");
         assert_eq!(phones.len(), 1);
         assert_eq!(phones[0].link, Link::Kio("mtp:/My%20%231".into()));

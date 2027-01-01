@@ -314,6 +314,10 @@ impl Pin {
             }
         } else {
             self.verify(rc, &lock, true)?;
+            // An editor that opened the copy meanwhile would save into a deleted file.
+            if snapshot.has_writer() {
+                return Err("Close the files you are editing in this item first.".into());
+            }
             if !snapshot.remove(&self.dir).map_err(error)? {
                 return Err("Local changes during verification were kept.".into());
             }

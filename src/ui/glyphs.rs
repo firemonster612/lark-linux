@@ -50,6 +50,7 @@ pub const THEME: &str = "theme";
 pub const SERVER: &str = "network";
 pub const CLOUD: &str = "cloud";
 pub const PIN: &str = "pin";
+pub const TAG: &str = "tag";
 pub const RECENT: &str = "recent";
 pub const CHECK: &str = "check";
 

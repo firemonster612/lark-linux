@@ -167,7 +167,12 @@ fn lists_home_and_mounted_drive_trash_items() {
     let drive_file = volume_trash.join("files/drive-item");
     fs::write(&home_file, b"home").unwrap();
     fs::write(&drive_file, b"drive").unwrap();
-    assert_eq!(items_at(&home, &[volume]), [home_file, drive_file]);
+    let second_mount = dir.path().join("second mount");
+    std::os::unix::fs::symlink(&volume, &second_mount).unwrap();
+    assert_eq!(
+        items_at(&home, &[volume, second_mount]),
+        [home_file, drive_file]
+    );
 }
 
 #[test]

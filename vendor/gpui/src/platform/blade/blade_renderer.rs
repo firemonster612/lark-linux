@@ -11,6 +11,7 @@ use blade_util::{BufferBelt, BufferBeltDescriptor};
 use bytemuck::{Pod, Zeroable};
 #[cfg(target_os = "macos")]
 use media::core_video::CVMetalTextureCache;
+use parking_lot::Mutex;
 use std::sync::Arc;
 
 const MAX_FRAME_TIME_MS: u32 = 10000;
@@ -122,7 +123,7 @@ struct PathRasterizationVertex {
     bounds: Bounds<ScaledPixels>,
 }
 
-struct BladePipelines {
+pub(super) struct BladePipelines {
     quads: gpu::RenderPipeline,
     shadows: gpu::RenderPipeline,
     path_rasterization: gpu::RenderPipeline,
@@ -315,31 +316,100 @@ impl BladePipelines {
     }
 }
 
+/// Lark: the pipelines every window shares, one set for each kind of surface.
+/// Compiling a set takes longer than the rest of opening a window.
+pub(super) struct PipelineCache {
+    gpu: Arc<gpu::Context>,
+    made: Mutex<Vec<(gpu::SurfaceInfo, u32, Arc<BladePipelines>)>>,
+}
+
+impl PipelineCache {
+    pub(super) fn new(gpu: Arc<gpu::Context>) -> Self {
+        Self {
+            gpu,
+            made: Mutex::default(),
+        }
+    }
+
+    fn get(&self, surface_info: gpu::SurfaceInfo, path_sample_count: u32) -> Arc<BladePipelines> {
+        let mut made = self.made.lock();
+        let found = made
+            .iter()
+            .find(|(info, samples, _)| (*info, *samples) == (surface_info, path_sample_count));
+        if let Some((_, _, pipelines)) = found {
+            return pipelines.clone();
+        }
+        let pipelines = BladePipelines::new(&self.gpu, surface_info, path_sample_count);
+        let pipelines = Arc::new(pipelines);
+        made.push((surface_info, path_sample_count, pipelines.clone()));
+        pipelines
+    }
+}
+
+impl Drop for PipelineCache {
+    fn drop(&mut self) {
+        for (_, _, mut pipelines) in self.made.get_mut().drain(..) {
+            if let Some(pipelines) = Arc::get_mut(&mut pipelines) {
+                pipelines.destroy(&self.gpu);
+            }
+        }
+    }
+}
+
+/// Lark: what paths are drawn to before the window. Made for the first path,
+/// since it takes up to 20 bytes per pixel of the window.
+struct PathTarget {
+    texture: gpu::Texture,
+    view: gpu::TextureView,
+    msaa: Option<(gpu::Texture, gpu::TextureView)>,
+}
+
+impl PathTarget {
+    fn new(
+        gpu: &gpu::Context,
+        format: gpu::TextureFormat,
+        size: gpu::Extent,
+        sample_count: u32,
+    ) -> Self {
+        let (texture, view) =
+            create_path_intermediate_texture(gpu, format, size.width, size.height);
+        let msaa =
+            create_msaa_texture_if_needed(gpu, format, size.width, size.height, sample_count);
+        Self {
+            texture,
+            view,
+            msaa,
+        }
+    }
+
+    fn destroy(self, gpu: &gpu::Context) {
+        for (texture, view) in [(self.texture, self.view)].into_iter().chain(self.msaa) {
+            gpu.destroy_texture(texture);
+            gpu.destroy_texture_view(view);
+        }
+    }
+}
+
 pub struct BladeSurfaceConfig {
     pub size: gpu::Extent,
     pub transparent: bool,
 }
 
-//Note: we could see some of these fields moved into `BladeContext`
-// so that they are shared between windows. E.g. `pipelines`.
-// But that is complicated by the fact that pipelines depend on
-// the format and alpha mode.
 pub struct BladeRenderer {
     gpu: Arc<gpu::Context>,
     surface: gpu::Surface,
     surface_config: gpu::SurfaceConfig,
     command_encoder: gpu::CommandEncoder,
     last_sync_point: Option<gpu::SyncPoint>,
-    pipelines: BladePipelines,
+    // Before the cache, which destroys them once no window holds them.
+    pipelines: Arc<BladePipelines>,
+    pipeline_cache: Arc<PipelineCache>,
     instance_belt: BufferBelt,
     atlas: Arc<BladeAtlas>,
     atlas_sampler: gpu::Sampler,
     #[cfg(target_os = "macos")]
     core_video_texture_cache: CVMetalTextureCache,
-    path_intermediate_texture: gpu::Texture,
-    path_intermediate_texture_view: gpu::TextureView,
-    path_intermediate_msaa_texture: Option<gpu::Texture>,
-    path_intermediate_msaa_texture_view: Option<gpu::TextureView>,
+    path_target: Option<PathTarget>,
     rendering_parameters: RenderingParameters,
 }
 
@@ -367,11 +437,9 @@ impl BladeRenderer {
             buffer_count: 2,
         });
         let rendering_parameters = RenderingParameters::from_env(context);
-        let pipelines = BladePipelines::new(
-            &context.gpu,
-            surface.info(),
-            rendering_parameters.path_sample_count,
-        );
+        let pipelines = context
+            .pipelines
+            .get(surface.info(), rendering_parameters.path_sample_count);
         let instance_belt = BufferBelt::new(BufferBeltDescriptor {
             memory: gpu::Memory::Shared,
             min_chunk_size: 0x1000,
@@ -384,23 +452,6 @@ impl BladeRenderer {
             min_filter: gpu::FilterMode::Linear,
             ..Default::default()
         });
-
-        let (path_intermediate_texture, path_intermediate_texture_view) =
-            create_path_intermediate_texture(
-                &context.gpu,
-                surface.info().format,
-                config.size.width,
-                config.size.height,
-            );
-        let (path_intermediate_msaa_texture, path_intermediate_msaa_texture_view) =
-            create_msaa_texture_if_needed(
-                &context.gpu,
-                surface.info().format,
-                config.size.width,
-                config.size.height,
-                rendering_parameters.path_sample_count,
-            )
-            .unzip();
 
         #[cfg(target_os = "macos")]
         let core_video_texture_cache = unsafe {
@@ -417,15 +468,13 @@ impl BladeRenderer {
             command_encoder,
             last_sync_point: None,
             pipelines,
+            pipeline_cache: Arc::clone(&context.pipelines),
             instance_belt,
             atlas,
             atlas_sampler,
             #[cfg(target_os = "macos")]
             core_video_texture_cache,
-            path_intermediate_texture,
-            path_intermediate_texture_view,
-            path_intermediate_msaa_texture,
-            path_intermediate_msaa_texture_view,
+            path_target: None,
             rendering_parameters,
         })
     }
@@ -479,35 +528,9 @@ impl BladeRenderer {
             self.surface_config.size = gpu_size;
             self.gpu
                 .reconfigure_surface(&mut self.surface, self.surface_config);
-            self.gpu.destroy_texture(self.path_intermediate_texture);
-            self.gpu
-                .destroy_texture_view(self.path_intermediate_texture_view);
-            if let Some(msaa_texture) = self.path_intermediate_msaa_texture {
-                self.gpu.destroy_texture(msaa_texture);
+            if let Some(target) = self.path_target.take() {
+                target.destroy(&self.gpu);
             }
-            if let Some(msaa_view) = self.path_intermediate_msaa_texture_view {
-                self.gpu.destroy_texture_view(msaa_view);
-            }
-            let (path_intermediate_texture, path_intermediate_texture_view) =
-                create_path_intermediate_texture(
-                    &self.gpu,
-                    self.surface.info().format,
-                    gpu_size.width,
-                    gpu_size.height,
-                );
-            self.path_intermediate_texture = path_intermediate_texture;
-            self.path_intermediate_texture_view = path_intermediate_texture_view;
-            let (path_intermediate_msaa_texture, path_intermediate_msaa_texture_view) =
-                create_msaa_texture_if_needed(
-                    &self.gpu,
-                    self.surface.info().format,
-                    gpu_size.width,
-                    gpu_size.height,
-                    self.rendering_parameters.path_sample_count,
-                )
-                .unzip();
-            self.path_intermediate_msaa_texture = path_intermediate_msaa_texture;
-            self.path_intermediate_msaa_texture_view = path_intermediate_msaa_texture_view;
         }
     }
 
@@ -517,9 +540,7 @@ impl BladeRenderer {
             self.surface_config.transparent = transparent;
             self.gpu
                 .reconfigure_surface(&mut self.surface, self.surface_config);
-            self.pipelines.destroy(&self.gpu);
-            self.pipelines = BladePipelines::new(
-                &self.gpu,
+            self.pipelines = self.pipeline_cache.get(
                 self.surface.info(),
                 self.rendering_parameters.path_sample_count,
             );
@@ -566,22 +587,33 @@ impl BladeRenderer {
         paths: &[Path<ScaledPixels>],
         width: f32,
         height: f32,
-    ) {
-        self.command_encoder
-            .init_texture(self.path_intermediate_texture);
-        if let Some(msaa_texture) = self.path_intermediate_msaa_texture {
+    ) -> gpu::TextureView {
+        let &mut PathTarget {
+            texture,
+            view,
+            msaa,
+        } = self.path_target.get_or_insert_with(|| {
+            PathTarget::new(
+                &self.gpu,
+                self.surface.info().format,
+                self.surface_config.size,
+                self.rendering_parameters.path_sample_count,
+            )
+        });
+        self.command_encoder.init_texture(texture);
+        if let Some((msaa_texture, _)) = msaa {
             self.command_encoder.init_texture(msaa_texture);
         }
 
-        let target = if let Some(msaa_view) = self.path_intermediate_msaa_texture_view {
+        let target = if let Some((_, msaa_view)) = msaa {
             gpu::RenderTarget {
                 view: msaa_view,
                 init_op: gpu::InitOp::Clear(gpu::TextureColor::TransparentBlack),
-                finish_op: gpu::FinishOp::ResolveTo(self.path_intermediate_texture_view),
+                finish_op: gpu::FinishOp::ResolveTo(view),
             }
         } else {
             gpu::RenderTarget {
-                view: self.path_intermediate_texture_view,
+                view,
                 init_op: gpu::InitOp::Clear(gpu::TextureColor::TransparentBlack),
                 finish_op: gpu::FinishOp::Store,
             }
@@ -619,6 +651,7 @@ impl BladeRenderer {
             );
             encoder.draw(0, vertices.len() as u32, 0, 1);
         }
+        view
     }
 
     pub fn destroy(&mut self) {
@@ -627,16 +660,9 @@ impl BladeRenderer {
         self.gpu.destroy_sampler(self.atlas_sampler);
         self.instance_belt.destroy(&self.gpu);
         self.gpu.destroy_command_encoder(&mut self.command_encoder);
-        self.pipelines.destroy(&self.gpu);
         self.gpu.destroy_surface(&mut self.surface);
-        self.gpu.destroy_texture(self.path_intermediate_texture);
-        self.gpu
-            .destroy_texture_view(self.path_intermediate_texture_view);
-        if let Some(msaa_texture) = self.path_intermediate_msaa_texture {
-            self.gpu.destroy_texture(msaa_texture);
-        }
-        if let Some(msaa_view) = self.path_intermediate_msaa_texture_view {
-            self.gpu.destroy_texture_view(msaa_view);
+        if let Some(target) = self.path_target.take() {
+            target.destroy(&self.gpu);
         }
     }
 
@@ -707,7 +733,7 @@ impl BladeRenderer {
                         continue;
                     };
                     drop(pass);
-                    self.draw_paths_to_intermediate(
+                    let paths_view = self.draw_paths_to_intermediate(
                         paths,
                         self.surface_config.size.width as f32,
                         self.surface_config.size.height as f32,
@@ -751,7 +777,7 @@ impl BladeRenderer {
                         0,
                         &ShaderPathsData {
                             globals,
-                            t_sprite: self.path_intermediate_texture_view,
+                            t_sprite: paths_view,
                             s_sprite: self.atlas_sampler,
                             b_path_sprites: instance_buf,
                         },

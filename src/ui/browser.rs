@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use gpui::{
     div, prelude::*, px, Context, FocusHandle, MouseButton, NavigationDirection, Subscription,
-    Window,
+    Task, UniformListScrollHandle, Window,
 };
 
 use crate::browse::listing::{Entry, Listing};
-use crate::browse::pane::{Display, Pick, Status};
+use crate::browse::pane::{Pick, Status};
 use crate::browse::places::{self, Place};
 use crate::browse::tagged;
 use crate::browse::view::View;
@@ -21,7 +21,8 @@ use super::editing::{self, Edit};
 use super::menu::Menu;
 use super::panes::{PaneId, PaneView, Tab};
 use super::preview::Preview;
-use super::settings::Saved;
+use super::settings::{Loaded, Saved};
+use super::sidebar::drive_glyph;
 use super::surprises::Surprises;
 use super::theme::{self, Theme};
 use super::thumbs::Thumbs;
@@ -30,7 +31,10 @@ use super::*;
 
 /// A Miller column for a folder other than the pane's own.
 pub(super) enum Column {
-    Loading,
+    /// Dropping the column drops its read.
+    Loading {
+        _read: Task<()>,
+    },
     Ready {
         listing: Arc<Listing>,
         visible: Vec<usize>,
@@ -43,12 +47,16 @@ pub(super) enum Column {
 pub(super) enum PendingScroll {
     /// Put this visible index at the top.
     Top(usize),
-    /// Bring the lead into view.
+    /// Bring the lead to the top, unless it is in view.
     Lead,
+    /// Scroll just far enough to show the lead, as when the selection moves.
+    Nearest,
 }
 
 pub struct Browser {
     blur: Option<super::blur::Blur>,
+    /// The desktop shows through the glass, as of the last frame.
+    pub(super) blurred: bool,
     pub(super) theme: Theme,
     pub(super) preferences: Option<preferences::Preferences>,
     pub(super) app_actions_state: app_actions::State,
@@ -102,6 +110,7 @@ impl Browser {
         dir: PathBuf,
         pick: Pick,
         error: Option<String>,
+        loaded: Loaded,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -114,10 +123,13 @@ impl Browser {
                 this.dismiss_menu_in(window, cx);
             }
         }));
-        let first = PaneView::new(0, dir, pick, Display::default(), cx);
+        let unreadable = loaded.error.clone();
+        let saved = Saved::new(loaded, window, cx);
+        let first = PaneView::new(0, dir, pick, saved.display(), cx);
         window.focus(&first.files_focus);
         let mut this = Browser {
             blur: super::blur::Blur::new(window),
+            blurred: false,
             theme: theme::daylight(),
             preferences: None,
             app_actions_state: Default::default(),
@@ -133,7 +145,7 @@ impl Browser {
             session: Default::default(),
             cursor: None,
             last_pane_id: 0,
-            saved: Saved::new(window, cx),
+            saved,
             thumbs: Thumbs::default(),
             preview: Preview::new(cx),
             field: field::Field::new(cx),
@@ -157,9 +169,8 @@ impl Browser {
             archive: None,
             _subscriptions: subscriptions,
         };
-        this.after_begin(cx);
         this.load_places(cx);
-        this.load_settings(cx);
+        this.start_settings(unreadable, cx);
         this.start_watching(cx);
         this.load_cloud(cx);
         this.watch_cloud(cx);
@@ -200,7 +211,7 @@ impl Browser {
                 roots.push(Place {
                     label: d.name.clone(),
                     path: m.clone(),
-                    icon: drive_icon(d),
+                    icon: drive_glyph(d),
                 });
             }
         }
@@ -276,7 +287,7 @@ impl Browser {
     }
 
     pub(super) fn rows_per_page(&self) -> usize {
-        ((f32::from(self.content_height) / self.row_height()).floor() as usize).max(1)
+        full_rows(self.view(), self.content_height.into(), self.row_height())
     }
 
     // ----- Filter -----
@@ -310,8 +321,13 @@ impl Browser {
         cx.notify();
     }
 
-    // ----- Places, drives and trash -----
+    // ----- View -----
+
     pub(super) fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
+        // Icons and List trade places item by item. See `tiles/switch.rs`.
+        if view != self.view() && (view == View::Columns || self.view() == View::Columns) {
+            self.slide.fade_in();
+        }
         let dir = self.pane.dir.clone();
         self.saved.settings.set_view(&dir, view);
         self.save_settings(cx);
@@ -359,25 +375,66 @@ impl Browser {
             View::List | View::Columns => 1,
         };
         match scroll {
+            PendingScroll::Top(pos) if pos < per_row => scroll_to_start(&self.list_scroll),
             PendingScroll::Top(pos) => self
                 .list_scroll
                 .scroll_to_item_strict(pos / per_row, gpui::ScrollStrategy::Top),
-            PendingScroll::Lead => {
+            PendingScroll::Lead => match self.pane.lead_position() {
+                Some(pos) if pos < per_row => scroll_to_start(&self.list_scroll),
+                Some(pos) => self
+                    .list_scroll
+                    .scroll_to_item(pos / per_row, gpui::ScrollStrategy::Top),
+                None => {}
+            },
+            PendingScroll::Nearest => {
                 if let Some(pos) = self.pane.lead_position() {
-                    self.list_scroll
-                        .scroll_to_item(pos / per_row, gpui::ScrollStrategy::Top);
+                    scroll_nearest(&self.list_scroll, pos / per_row, self.row_height());
                 }
             }
         }
     }
 }
 
+/// Scrolls to the very top, margin included, where a folder too short to scroll
+/// rests. Scrolling to the first row would hide the margin above it.
+fn scroll_to_start(list: &UniformListScrollHandle) {
+    let list = &list.0.borrow().base_handle;
+    list.set_offset(gpui::point(list.offset().x, px(0.)));
+}
+
+/// Shows `row` at the edge it is past: the top when it is above the view,
+/// else the bottom. Leaves the list alone while the row is in view.
+fn scroll_nearest(list: &UniformListScrollHandle, row: usize, row_height: f32) {
+    let scrolled = -f32::from(list.0.borrow().base_handle.offset().y);
+    if row == 0 {
+        return scroll_to_start(list);
+    }
+    let strategy = if row as f32 * row_height < scrolled {
+        gpui::ScrollStrategy::Top
+    } else {
+        gpui::ScrollStrategy::Bottom
+    };
+    list.scroll_to_item(row, strategy);
+}
+
+/// How many rows a file area `height` tall shows whole, at least one.
+fn full_rows(view: View, height: f32, row_height: f32) -> usize {
+    let around = match view {
+        View::Icons => 2. * super::grid::MARGIN,
+        View::List => super::list::AROUND_ROWS,
+        View::Columns => super::columns::AROUND_ROWS,
+    };
+    (((height - around) / row_height).floor() as usize).max(1)
+}
+
 impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.capture_geometry(window);
+        self.read_shown_desk(cx);
         self.sync_watch();
         self.sync_feedback_focus(window, cx);
         self.advance_transfers(window, cx);
+        self.request_tray_thumbs(cx);
         let viewport = window.viewport_size();
         let show_sidebar = viewport.width >= px(760.);
         self.sidebar_px = if show_sidebar {
@@ -386,7 +443,7 @@ impl Render for Browser {
             px(0.)
         };
         let translucent = self.saved.settings.translucent_window;
-        let blurred = self.blur.as_mut().is_some_and(|blur| {
+        self.blurred = self.blur.as_mut().is_some_and(|blur| {
             blur.update(window, translucent);
             translucent && blur.supported()
         });
@@ -397,7 +454,7 @@ impl Render for Browser {
         self.focus_edit(window);
         self.sync_region_focus(window);
         self.place_preview(window, cx);
-        self.sync_preview(window, cx);
+        self.sync_preview(cx);
         let title = self.desk_label(self.tab, &self.roots());
         if title != self.title {
             window.set_window_title(&format!("{title} — Lark"));
@@ -407,7 +464,7 @@ impl Render for Browser {
         // The desk strip and field need the same presence value this frame.
         let field = self.render_field(window, cx);
         let t = &self.theme;
-        super::frame::glass(window, t, blurred)
+        super::frame::glass(window, t, self.blurred)
             .id("lark")
             .key_context(if self.modal_open() {
                 "Modal"
@@ -605,14 +662,61 @@ impl Browser {
     }
 }
 
-pub(super) fn drive_icon(d: &Drive) -> &'static str {
-    if d.can_eject {
-        "removable"
-    } else {
-        "drive"
-    }
-}
-
 pub(super) fn trash_files() -> PathBuf {
     lark::ops::trash_dir().join("files")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::test_window;
+    use gpui::{point, ScrollStrategy};
+
+    #[test]
+    fn a_page_holds_only_rows_that_fit_whole() {
+        // 640 px less List's 30 px header, 4 px gap and 12 px below the rows.
+        assert_eq!(full_rows(View::List, 640., 40.), 14);
+        assert_eq!(full_rows(View::List, 646., 40.), 15);
+        assert_eq!(full_rows(View::Columns, 640., 40.), 15);
+        assert_eq!(full_rows(View::Icons, 640., 152.), 4);
+        assert_eq!(full_rows(View::List, 20., 40.), 1);
+    }
+
+    #[test]
+    fn a_folder_that_scrolls_opens_at_its_top_margin_and_comes_back_to_it() {
+        if !test_window::alone("ui::browser::tests::a_folder_that_scrolls_opens_at_its_top_margin_and_comes_back_to_it") {
+            return;
+        }
+        let names: Vec<_> = (100..400).map(|n| format!("{n}.txt")).collect();
+        let dir = test_window::folder(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut app = gpui::TestAppContext::single();
+        let (browser, window) = test_window::open(&mut app, dir);
+        let scrolled = |window: &mut gpui::VisualTestContext| {
+            browser.read_with(window, |browser, _| {
+                let list = browser.list_scroll.0.borrow();
+                assert!(list.base_handle.max_offset().height > px(0.));
+                -f32::from(list.base_handle.offset().y)
+            })
+        };
+        assert_eq!(scrolled(window), 0.);
+        window.simulate_keystrokes("end");
+        assert!(scrolled(window) > 0.);
+        window.simulate_keystrokes("home");
+        assert_eq!(scrolled(window), 0.);
+    }
+
+    #[test]
+    fn a_moved_lead_enters_from_the_edge_it_is_past() {
+        let list = UniformListScrollHandle::new();
+        list.0
+            .borrow()
+            .base_handle
+            .set_offset(point(px(0.), px(-400.)));
+        let strategy = |row| {
+            scroll_nearest(&list, row, 40.);
+            list.0.borrow().deferred_scroll_to_item.unwrap().strategy
+        };
+        assert_eq!(strategy(9), ScrollStrategy::Top);
+        assert_eq!(strategy(25), ScrollStrategy::Bottom);
+    }
 }

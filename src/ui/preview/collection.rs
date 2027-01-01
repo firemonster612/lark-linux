@@ -1,26 +1,33 @@
 //! The Space preview for things with contents: a folder, an archive or a
 //! CSV/TSV file, shown as a read-only, sortable table. Clicking a folder row
 //! opens it and Up goes back, never above the previewed item. Loading runs on
-//! a worker and results for an older place are dropped.
+//! a worker, and leaving a place drops its load.
 
 mod table;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, uniform_list, AnyElement, Context, FontWeight, Pixels, SharedString,
+    div, prelude::*, px, uniform_list, AnyElement, Context, Pixels, SharedString, Task,
     UniformListScrollHandle, Window,
 };
+use lark::archive::Progress;
 
 use self::table::{Items, Mark, Place, Table, MAX_ROWS};
 use crate::browse::format;
 use crate::browse::view::ListingOptions;
 use crate::ui::theme::{self, Theme};
 use crate::ui::widgets::icon_button::icon_button;
-use crate::ui::widgets::{body_text, line_icon};
+use crate::ui::widgets::{body_text, line_icon, tip};
+
+use super::viewer_bar::{bar, FRAME_R};
 
 const ROW_H: Pixels = px(28.);
-const CELL_PAD: f32 = 10.;
+const HEAD_H: Pixels = px(32.);
+const CELL_PAD: f32 = 12.;
+/// More room before the first column and after the last.
+const EDGE: f32 = 4.;
 const ICON: f32 = 16.;
 
 enum State {
@@ -36,14 +43,21 @@ pub(super) struct Collection {
     place: Place,
     /// The archive's listing, read once.
     items: Option<Items>,
+    /// Stops reading an archive when the preview moves on.
+    reading: Arc<Progress>,
     state: State,
-    /// Bumped per load, so a slower older load can't overwrite a newer one.
-    generation: u64,
+    load: Task<()>,
     scroll: UniformListScrollHandle,
 }
 
+impl Drop for Collection {
+    fn drop(&mut self) {
+        self.reading.cancel();
+    }
+}
+
 impl Collection {
-    /// Archive, CSV and TSV files. The parent previews folders itself.
+    /// Archive, CSV and TSV files. Folders use this viewer too.
     pub(super) fn supports(path: &Path) -> bool {
         lark::archive::Format::of(path).is_some()
             || path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
@@ -67,8 +81,9 @@ impl Collection {
             theme,
             place: place.clone(),
             items: None,
+            reading: Arc::default(),
             state: State::Loading,
-            generation: 0,
+            load: Task::ready(()),
             scroll: UniformListScrollHandle::new(),
         };
         this.go(place, cx);
@@ -76,20 +91,16 @@ impl Collection {
     }
 
     fn go(&mut self, place: Place, cx: &mut Context<Self>) {
-        self.generation += 1;
-        let generation = self.generation;
         self.place = place.clone();
         self.state = State::Loading;
         let (path, items, listing) = (self.path.clone(), self.items.clone(), self.listing);
-        cx.spawn(async move |this, cx| {
+        let reading = self.reading.clone();
+        self.load = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { table::load(&path, &place, items, listing) })
+                .spawn(async move { table::load(&path, &place, items, listing, &reading) })
                 .await;
             this.update(cx, |this, cx| {
-                if this.generation != generation {
-                    return;
-                }
                 this.state = match result {
                     Ok((table, items)) => {
                         this.items = this.items.take().or(items);
@@ -101,8 +112,7 @@ impl Collection {
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        });
         cx.notify();
     }
 
@@ -121,6 +131,8 @@ impl Collection {
         }
     }
 
+    /// Up, where this is, and how much it holds. A table is only itself, and
+    /// the window names it already.
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = &self.theme;
         let up = self.place.up(&self.path);
@@ -129,56 +141,52 @@ impl Collection {
             State::Ready(table) => format::items(table.rows.len()),
             _ => String::new(),
         };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .px(px(8.))
-            .h(px(40.))
-            .border_b_1()
-            .border_color(t.line)
-            .when(self.place != Place::Table, |d| {
-                d.child(
-                    icon_button("collection-up", "up", up.is_some(), t).when_some(up, |b, up| {
-                        b.on_click(cx.listener(move |this, _, _, cx| this.go(up.clone(), cx)))
-                    }),
-                )
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(body_text("location", self.place.label(&self.path), t)),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(t.fg2)
-                    .child(body_text("count", count, t)),
-            )
+        let place = (self.place != Place::Table).then(|| {
+            let back = icon_button("collection-up", "up", up.is_some(), t)
+                .tooltip(tip("Up", t))
+                .when_some(up, |b, up| {
+                    b.on_click(cx.listener(move |this, _, _, cx| this.go(up.clone(), cx)))
+                });
+            let label = body_text("location", self.place.label(&self.path), t);
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(px(4.))
+                .child(back)
+                .child(div().min_w_0().truncate().text_color(t.fg).child(label))
+        });
+        bar(t).pr(px(CELL_PAD + EDGE)).children(place).child(
+            div()
+                .flex_none()
+                .when(self.place == Place::Table, |d| {
+                    d.pl(px(CELL_PAD + EDGE - 5.))
+                })
+                .child(body_text("count", count, t)),
+        )
     }
 
     fn header(&self, table: &Table, cx: &mut Context<Self>) -> impl IntoElement {
         let t = &self.theme;
+        let listing = table.listing.is_some();
         div()
             .flex()
             .flex_none()
             .w_full()
-            .h(ROW_H)
+            .h(HEAD_H)
+            .px(px(EDGE))
             .border_b_1()
             .border_color(t.line)
+            .text_size(px(12.))
             .text_color(t.fg2)
-            .font_weight(FontWeight::MEDIUM)
             .children(table.columns.iter().enumerate().map(|(i, column)| {
                 let arrow = match table.sort {
                     Some((c, false)) if c == i => Some("sort-up"),
                     Some((c, true)) if c == i => Some("sort-down"),
                     _ => None,
                 };
-                cell(i, column.width)
+                cell(i == 0 && listing, column.width)
                     .id(("collection-head", i))
                     .gap(px(4.))
                     .cursor_pointer()
@@ -209,16 +217,18 @@ impl Collection {
                             .flex()
                             .w_full()
                             .h(ROW_H)
+                            .px(px(EDGE))
                             .border_b_1()
                             .border_color(t.line.opacity(0.5))
-                            .hover(|d| d.bg(t.hover))
                             .when(folder, |d| {
                                 d.cursor_pointer()
+                                    .hover(|d| d.bg(t.hover))
+                                    .active(|d| d.bg(t.line))
                                     .on_click(cx.listener(move |this, _, _, cx| this.open(i, cx)))
                             })
                             .children(row.cells.iter().enumerate().map(|(c, text)| {
                                 let column = &table.columns[c];
-                                cell(c, column.width)
+                                cell(c == 0 && marks, column.width)
                                     .when(c == 0 && marks, |d| {
                                         d.child(if folder {
                                             line_icon("folder", ICON, t.accent).into_any_element()
@@ -244,8 +254,9 @@ impl Collection {
     }
 }
 
-/// One cell. The first column grows to fill the row.
-fn cell(column: usize, width: f32) -> gpui::Div {
+/// One cell. A listing's names `grow` to fill the row. A table's columns keep
+/// to their text, so its cells stay near each other.
+fn cell(grow: bool, width: f32) -> gpui::Div {
     div()
         .flex()
         .items_center()
@@ -253,8 +264,7 @@ fn cell(column: usize, width: f32) -> gpui::Div {
         .px(px(CELL_PAD))
         .min_w(px(width))
         .w(px(width))
-        .when(column == 0, |d| d.flex_1())
-        .when(column > 0, |d| d.flex_none())
+        .map(|d| if grow { d.flex_1() } else { d.flex_none() })
         .overflow_hidden()
 }
 
@@ -282,7 +292,7 @@ impl Render for Collection {
                         .flex_col()
                         .h_full()
                         .min_w_full()
-                        .w(px(table.width()))
+                        .w(px(table.width() + 2. * EDGE))
                         .child(self.header(table, cx))
                         .child(self.rows(table, cx)),
                 );
@@ -294,11 +304,12 @@ impl Render for Collection {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .rounded(px(FRAME_R))
             .bg(t.window_bg)
             .text_color(t.fg)
             .font_family(theme::FONT)
             .text_size(theme::TEXT)
-            .child(self.toolbar(cx))
             .child(body)
+            .child(self.toolbar(cx))
     }
 }

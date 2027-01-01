@@ -42,11 +42,17 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     })
 }
 
+/// Shares all of `source`'s blocks with the new, empty `dest`, copy-on-write.
+/// False, with `dest` untouched, where the filesystem can't.
+pub(super) fn clone_file(source: &File, dest: &File) -> bool {
+    // SAFETY: both descriptors stay open for the call.
+    unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) == 0 }
+}
+
 /// Fills the new, empty `dest` with `source` from its start: a copy-on-write
 /// clone where the filesystem allows one, otherwise a copy of at most `len` bytes.
 pub fn clone_or_copy(mut source: &File, mut dest: &File, len: u64) -> io::Result<()> {
-    // SAFETY: both descriptors stay open for the call.
-    if unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } == 0 {
+    if clone_file(source, dest) {
         return Ok(());
     }
     source.rewind()?;

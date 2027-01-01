@@ -9,8 +9,9 @@ use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, size, Bounds, Context, DispatchPhase, Div, Keystroke,
-    MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, TextRun,
+    canvas, div, fill, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context,
+    DispatchPhase, Div, Keystroke, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, TextAlign,
+    TextRun,
 };
 
 use super::theme::Theme;
@@ -204,6 +205,16 @@ impl TextField {
         (view.text == self.text).then(|| view.hit(f32::from(x)))
     }
 
+    /// Applies `key`, reading and writing the clipboard.
+    pub fn press(&mut self, key: &Keystroke, cx: &mut App) -> FieldKey {
+        let paste = || cx.read_from_clipboard().and_then(|item| item.text());
+        let result = self.key(key, paste);
+        if let FieldKey::Copied(text) = &result {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        }
+        result
+    }
+
     /// Applies `key`. `paste` reads the clipboard, only when pasting.
     pub fn key(&mut self, key: &Keystroke, paste: impl FnOnce() -> Option<String>) -> FieldKey {
         let m = key.modifiers;
@@ -364,16 +375,17 @@ impl TextField {
 
     /// The text with the selection highlighted, or a caret when nothing is
     /// selected. Without focus it is plain text. `placeholder` shows while
-    /// the field is empty. Text wider than the field scrolls to keep the
-    /// cursor in view. While a drag runs, the pointer moving anywhere in the
-    /// window extends it; `field` finds this field in `V`.
+    /// the field is empty. Text takes the alignment around it, and when wider
+    /// than the field it scrolls to keep the cursor in view. While a drag
+    /// runs, the pointer moving anywhere in the window extends it; `field`
+    /// finds this field in `V`.
     pub fn render<V: 'static>(
         &self,
         t: &Theme,
         focused: bool,
         placeholder: &str,
         cx: &Context<V>,
-        field: fn(&mut V) -> Option<&mut TextField>,
+        field: impl Fn(&mut V) -> Option<&mut TextField> + Clone + 'static,
     ) -> Div {
         let text = self.text.clone();
         let placeholder = placeholder.to_string();
@@ -398,14 +410,22 @@ impl TextField {
                 let mut view = view.borrow_mut();
                 view.stops = View::measure(&text, |at| f32::from(line.x_for_index(at)));
                 view.text = text;
-                view.left = f32::from(bounds.left());
-                view.follow(cursor, f32::from(bounds.size.width));
-                (line, view.scroll, view.x(sel.start), view.x(sel.end))
+                let width = f32::from(bounds.size.width);
+                let spare = (width - CARET_W - f32::from(line.width)).max(0.);
+                let indent = match style.text_align {
+                    TextAlign::Left => 0.,
+                    TextAlign::Center => (spare / 2.).round(),
+                    TextAlign::Right => spare,
+                };
+                view.left = f32::from(bounds.left()) + indent;
+                view.follow(cursor, width);
+                let left = px(view.left - view.scroll);
+                (line, left, view.x(sel.start), view.x(sel.end))
             },
-            move |bounds, (line, scroll, sel_x0, sel_x1), window, cx| {
+            move |bounds, (line, left, sel_x0, sel_x1), window, cx| {
                 let line_h = window.line_height();
                 let top = bounds.center().y - line_h / 2.;
-                let x = |at: f32| bounds.left() + px(at - scroll);
+                let x = |at: f32| left + px(at);
                 if focused && sel_x1 > sel_x0 {
                     let area =
                         Bounds::new(point(x(sel_x0), top), size(px(sel_x1 - sel_x0), line_h));
@@ -419,11 +439,11 @@ impl TextField {
                     window.paint_quad(fill(caret, caret_color));
                 }
                 if let Some(entity) = dragging {
-                    let moved = entity.clone();
+                    let (moved, moving) = (entity.clone(), field.clone());
                     window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                         if phase == DispatchPhase::Capture {
                             let _ = moved.update(cx, |v, cx| {
-                                let Some(f) = field(v) else { return };
+                                let Some(f) = moving(v) else { return };
                                 let held = event.pressed_button == Some(MouseButton::Left);
                                 if !held {
                                     f.mouse_up();

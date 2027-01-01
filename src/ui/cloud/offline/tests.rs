@@ -1,5 +1,6 @@
 use super::*;
 use crate::ui::cloud::Account;
+use crate::ui::test_window::alone;
 use std::os::unix::fs::PermissionsExt;
 
 fn fake_pin(dir: &Path, relative: &str, folder: bool) -> Pin {
@@ -153,6 +154,145 @@ fn single_file_bisync_uses_exact_input_and_extension_preserving_conflicts() {
     );
 }
 
+/// Deleting a file an editor has open would lose what it saves next.
+#[test]
+fn release_keeps_a_copy_that_is_open_for_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let pin = fake_pin(dir.path(), "draft.txt", false);
+    fs::write(pin.local(), "draft").unwrap();
+    let rc = fake_rclone(dir.path(), "test \"$1\" = check");
+    let editor = fs::File::options().write(true).open(pin.local()).unwrap();
+
+    let error = pin.release(&rc).unwrap_err();
+    assert!(error.contains("Close the files"), "{error}");
+    assert_eq!(fs::read(pin.local()).unwrap(), b"draft");
+
+    drop(editor);
+    assert_eq!(pin.release(&rc).unwrap(), "Online-only");
+    assert!(!dir.path().join("files").exists());
+}
+
+/// `/proc` names open files by their real path, and `~/.local/share` may be a
+/// link to another disk.
+#[test]
+fn release_sees_a_writer_beneath_a_linked_folder() {
+    let base = tempfile::tempdir().unwrap();
+    let (disk, link) = (base.path().join("disk"), base.path().join("link"));
+    fs::create_dir(&disk).unwrap();
+    std::os::unix::fs::symlink(&disk, &link).unwrap();
+    let pin = fake_pin(&link, "draft.txt", false);
+    fs::write(pin.local(), "draft").unwrap();
+    let rc = fake_rclone(base.path(), "test \"$1\" = check");
+    let _editor = fs::File::options().write(true).open(pin.local()).unwrap();
+
+    let error = pin.release(&rc).unwrap_err();
+    assert!(error.contains("Close the files"), "{error}");
+    assert_eq!(fs::read(pin.local()).unwrap(), b"draft");
+}
+
+/// An editor that has the file open keeps it, and what it saves next.
+#[test]
+fn sync_keeps_a_file_that_is_open_for_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let pin = fake_pin(dir.path(), "album", true);
+    fs::create_dir(pin.local()).unwrap();
+    let path = pin.local().join("song.txt");
+    fs::write(&path, "old bytes").unwrap();
+    let rc = fake_rclone(
+        dir.path(),
+        r#"
+        test "$1" = bisync
+        printf 'new remote bytes' > "$3/song.txt"
+    "#,
+    );
+    let mut editor = fs::File::options().write(true).open(&path).unwrap();
+
+    let result = pin.sync(&rc).unwrap_err();
+    assert!(result.contains("conflicted copies"), "{result}");
+    std::io::Write::write_all(&mut editor, b"new local bytes").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"new local bytes");
+    assert_eq!(
+        fs::read(path.with_file_name("song.conflicted copy1.txt")).unwrap(),
+        b"new remote bytes"
+    );
+}
+
+/// `exiftool -P` and others edit in place and put the time back.
+#[test]
+fn sync_keeps_an_edit_that_restored_its_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let pin = fake_pin(dir.path(), "album", true);
+    fs::create_dir(pin.local()).unwrap();
+    let path = pin.local().join("song.txt");
+    fs::write(&path, "old local bytes").unwrap();
+    let rc = fake_rclone(
+        dir.path(),
+        r#"
+        test "$1" = bisync
+        song="$root/files/album/song.txt"
+        touch -r "$song" "$root/time"
+        printf 'new local bytes' > "$song"
+        touch -r "$root/time" "$song"
+        printf 'new remote bytes' > "$3/song.txt"
+    "#,
+    );
+
+    let result = pin.sync(&rc).unwrap_err();
+    assert!(result.contains("conflicted copies"), "{result}");
+    assert_eq!(fs::read(&path).unwrap(), b"new local bytes");
+}
+
+/// `/proc` hides the files of a program that set itself undumpable. In a
+/// process of its own, so the fork holds no other test's files.
+#[test]
+fn sync_keeps_a_file_that_a_hidden_program_has_open() {
+    if !alone("ui::cloud::offline::tests::sync_keeps_a_file_that_a_hidden_program_has_open") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let pin = fake_pin(dir.path(), "album", true);
+    fs::create_dir(pin.local()).unwrap();
+    let path = pin.local().join("song.txt");
+    fs::write(&path, "old bytes").unwrap();
+    let rc = fake_rclone(
+        dir.path(),
+        r#"
+        test "$1" = bisync || exit 0
+        printf 'new remote bytes' > "$3/song.txt"
+    "#,
+    );
+    let editor = fs::File::options().write(true).open(&path).unwrap();
+    // SAFETY: the child only makes system calls and never returns.
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        unsafe {
+            libc::prctl(libc::PR_SET_DUMPABLE, 0);
+            loop {
+                libc::pause();
+            }
+        }
+    }
+    assert!(child > 0, "no process to hide");
+    drop(editor);
+    // Root sees it even so.
+    (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        fs::read_dir(format!("/proc/{child}/fd")).is_err()
+    });
+
+    let result = pin.sync(&rc);
+    let released = pin.release(&rc);
+    let synced = fs::read(&path).unwrap();
+    unsafe {
+        libc::kill(child, libc::SIGKILL);
+        libc::waitpid(child, std::ptr::null_mut(), 0);
+    }
+    assert_eq!(synced, b"old bytes", "{result:?}");
+    assert!(result.unwrap_err().contains("conflicted copies"));
+    let released = released.unwrap_err();
+    assert!(released.contains("Close the files"), "{released}");
+}
+
 #[test]
 fn release_unpins_missing_single_file_and_reports_leftovers() {
     let base = tempfile::tempdir().unwrap();
@@ -251,7 +391,9 @@ fn real_rclone_offline() {
     assert_eq!(fs::read_to_string(pin.local()).unwrap(), "local");
     assert_eq!(fs::read_to_string(&path).unwrap(), "first");
     // Simulate the listing names written by pre-staging Lark.
-    for entry in fs::read_dir(pin.dir.join("state")).unwrap() {
+    // Listed first: a folder read while its files are renamed can repeat them.
+    let listings: Vec<_> = fs::read_dir(pin.dir.join("state")).unwrap().collect();
+    for entry in listings {
         let entry = entry.unwrap();
         let name = entry.file_name().into_string().unwrap();
         assert!(name.contains("_.lark-stage_files"));

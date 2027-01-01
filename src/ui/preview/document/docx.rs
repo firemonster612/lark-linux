@@ -34,7 +34,7 @@ pub struct Text {
 
 /// Blocking: the paragraphs of the DOCX at `path`, or `None` if it isn't one.
 pub fn read(path: &Path) -> Option<Text> {
-    let file = super::convert::open_regular(path)?;
+    let file = lark::media::open_regular(path).ok()?;
     let mut zip = zip::ZipArchive::new(BufReader::new(file)).ok()?;
     let xml = zip.by_name("word/document.xml").ok()?;
     parse(BufReader::new(xml.take(MAX_XML_BYTES)))

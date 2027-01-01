@@ -2,6 +2,7 @@
 //! the worker running it and the UI.
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -34,14 +35,6 @@ impl ConflictOptions {
         }
     }
 }
-/// Names already taken in the destination while a transfer waits for a choice.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Taken {
-    /// The first source whose name is taken.
-    pub first: OsString,
-    /// How many names are taken, `first` included.
-    pub count: usize,
-}
 
 pub struct Control {
     cancel: AtomicBool,
@@ -56,8 +49,8 @@ struct State {
     conflict: Option<Conflict>,
     answer: Option<Conflict>,
     options: ConflictOptions,
-    /// Names taken while the worker waits for `choose_for`.
-    taken: Option<Taken>,
+    /// The path taken while the worker waits for `choose_for`.
+    taken: Option<PathBuf>,
 }
 
 /// How often a waiting worker rechecks, in case a wakeup is missed.
@@ -113,8 +106,9 @@ impl Control {
         self.state().paused
     }
 
-    /// The taken names while the transfer waits for `choose_for`.
-    pub fn taken(&self) -> Option<Taken> {
+    /// The path in the destination whose name is taken, while the transfer
+    /// waits for `choose_for`. Merging reaches paths inside its folders.
+    pub fn taken(&self) -> Option<PathBuf> {
         self.state().taken.clone()
     }
 
@@ -133,20 +127,25 @@ impl Control {
         }
     }
 
-    pub(super) fn flag(&self) -> &AtomicBool {
-        &self.cancel
-    }
-
-    pub(super) fn wait_while_paused(&self) {
+    /// Holds while paused, then reports whether to stop.
+    pub(super) fn stopped(&self) -> bool {
         let mut state = self.state();
         while state.paused && !self.is_cancelled() {
             state = self.wait(state);
         }
+        self.is_cancelled()
     }
 
-    /// The choice for `taken` names, waiting for one if none was made.
+    /// Whether `decide` can answer with Replace, given the choice already made
+    /// for all remaining names.
+    pub(super) fn may_replace(&self, options: ConflictOptions) -> bool {
+        let standing = self.state().conflict.filter(|&c| options.allows(c));
+        options.replace && standing.is_none_or(|choice| choice == Conflict::Replace)
+    }
+
+    /// The choice for the `taken` path, waiting for one if none was made.
     /// `None` once cancelled.
-    pub(super) fn decide(&self, taken: Taken, options: ConflictOptions) -> Option<Conflict> {
+    pub(super) fn decide(&self, taken: PathBuf, options: ConflictOptions) -> Option<Conflict> {
         let mut state = self.state();
         if self.is_cancelled() {
             return None;
@@ -172,45 +171,5 @@ impl Control {
             .wait_timeout(state, RECHECK)
             .unwrap_or_else(PoisonError::into_inner)
             .0
-    }
-}
-
-/// Where a running operation checks for cancel, and for pause if it has a
-/// `Control`.
-#[derive(Clone, Copy)]
-pub(super) struct Gate<'a> {
-    cancel: &'a AtomicBool,
-    pub control: Option<&'a Control>,
-}
-
-impl Gate<'_> {
-    /// Holds while paused, then reports whether to stop.
-    pub fn stopped(&self) -> bool {
-        if let Some(control) = self.control {
-            control.wait_while_paused();
-        }
-        self.cancelled()
-    }
-
-    pub fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
-    }
-}
-
-impl<'a> From<&'a AtomicBool> for Gate<'a> {
-    fn from(cancel: &'a AtomicBool) -> Self {
-        Self {
-            cancel,
-            control: None,
-        }
-    }
-}
-
-impl<'a> From<&'a Control> for Gate<'a> {
-    fn from(control: &'a Control) -> Self {
-        Self {
-            cancel: control.flag(),
-            control: Some(control),
-        }
     }
 }

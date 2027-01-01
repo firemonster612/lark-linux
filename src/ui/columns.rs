@@ -15,21 +15,26 @@ use gpui::{
 };
 
 use crate::browse::format;
-use crate::browse::kind::file_type;
 use crate::browse::listing::Entry;
 use crate::browse::pane::Status;
 
 use super::browser::{Browser, Column};
-use super::widgets::{item_row, line_icon, tip, ArtStyle, Mark, ROW_ART_W};
+use super::chrome::Nothing;
+use super::widgets::{item_row, line_icon, strength, tip, Mark, NAME_SIZE, ROW_ART_W};
 
 /// Folder columns narrower than this make the view show fewer of them.
 const COLUMN_MIN_W: f32 = 190.;
 const PREVIEW_W: f32 = 280.;
+/// The box a picture fits in on the preview, and the square for an icon.
+const PREVIEW_ART: (f32, f32) = (240., 200.);
+const PREVIEW_ICON: f32 = 128.;
 /// Padding inside each column, around its rows.
 const COLUMN_PAD: f32 = 6.;
+/// The file area's height that rows don't get: the padding and the top border.
+pub(super) const AROUND_ROWS: f32 = 2. * COLUMN_PAD + 1.;
 /// Row padding at either end and the gap between its parts.
-const ROW_PAD: f32 = 8.;
-const ROW_GAP: f32 = 8.;
+pub(super) const ROW_PAD: f32 = 8.;
+pub(super) const ROW_GAP: f32 = 8.;
 const CHEVRON: f32 = 10.;
 
 /// What follows the pane's own column.
@@ -55,16 +60,30 @@ impl Layout {
         self.ancestors.len() + 1 + usize::from(matches!(self.trailing, Trailing::Folder(_)))
     }
 
-    /// Horizontal scroll offset that puts the pane's folder at the left
-    /// edge, or as far left as the columns after it allow.
-    fn reveal_offset(&self, view_width: Pixels) -> Pixels {
+    /// How far the columns scroll in a view `view_width` wide.
+    fn scroll_range(&self, view_width: Pixels) -> Pixels {
         let preview = match self.trailing {
             Trailing::Preview(_) => px(PREVIEW_W),
             _ => px(0.),
         };
         let total = self.width * self.folder_count() as f32 + preview;
+        (total - view_width).max(px(0.))
+    }
+
+    /// Horizontal scroll offset that puts the pane's folder at the left
+    /// edge, or as far left as the columns after it allow.
+    fn reveal_offset(&self, view_width: Pixels) -> Pixels {
         let current = self.width * self.ancestors.len() as f32;
-        current.min(total - view_width).max(px(0.))
+        current.min(self.scroll_range(view_width))
+    }
+
+    /// Whether ancestor `index` is in view at `scrolled`. A column just past
+    /// either edge counts, since a glide or a wheel notch still moves the
+    /// columns after this is asked.
+    fn in_view(&self, index: usize, scrolled: Pixels, view_width: Pixels) -> bool {
+        let scrolled = scrolled.min(self.scroll_range(view_width));
+        let left = self.width * index as f32 - scrolled;
+        left > -2. * self.width && left < view_width + self.width
     }
 }
 
@@ -92,8 +111,13 @@ impl Browser {
             .border_color(self.theme.line);
         let ancestors = layout.ancestors.iter();
         let onward = layout.ancestors.iter().skip(1).chain([&self.pane.dir]);
-        for (dir, highlight) in ancestors.zip(onward) {
-            row = row.child(self.other_column(dir.clone(), Some(highlight.clone()), w, cx));
+        let scrolled = -self.columns_scroll.offset().x;
+        for (i, (dir, highlight)) in ancestors.zip(onward).enumerate() {
+            row = row.child(if layout.in_view(i, scrolled, self.content_width) {
+                self.other_column(dir.clone(), Some(highlight.clone()), w, cx)
+            } else {
+                div().flex_none().w(w).into_any_element()
+            });
         }
         row = row.child(self.current_column(active, focused, w, cx));
         let row = match layout.trailing {
@@ -186,16 +210,12 @@ impl Browser {
         &self,
         dir: PathBuf,
         width: Pixels,
-        message: String,
+        nothing: Nothing,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.column_frame(dir, width, cx)
-            .pt(px(18.))
-            .px(px(8.))
-            .text_size(px(12.))
-            .text_center()
-            .text_color(self.theme.fg2)
-            .child(message)
+            .px(px(12.))
+            .child(nothing.render(&self.theme))
             .into_any_element()
     }
 
@@ -209,15 +229,11 @@ impl Browser {
     ) -> AnyElement {
         let pane = &self.pane;
         let dir = pane.dir.clone();
-        let message = match &pane.status {
-            Status::Loading => Some(String::new()),
-            Status::Failed(e) => Some(format!("Can't open this folder. {e}")),
-            Status::Ready if pane.visible.is_empty() && self.searching() => Some(self.no_matches()),
-            Status::Ready if pane.visible.is_empty() => Some("This folder is empty".into()),
-            Status::Ready => None,
-        };
-        if let Some(message) = message {
-            return self.column_message(dir, width, message, cx);
+        if pane.status == Status::Loading {
+            return self.column_frame(dir, width, cx).into_any_element();
+        }
+        if let Some(nothing) = self.nothing_shown() {
+            return self.column_message(dir, width, nothing, cx);
         }
         let (id, editing) = (self.pane_id, self.is_active_pane());
         let list = uniform_list(
@@ -238,7 +254,7 @@ impl Browser {
                             let entry = this.pane.entry(ix);
                             let is_dir = entry.is_dir;
                             let rename = (editing && this.renaming() == Some(entry.path.as_path()))
-                                .then(|| this.rename_field(false, cx));
+                                .then(|| this.rename_field(cx));
                             let row = this.column_row(entry, mark, width, rename, window);
                             this.item_mouse(row, pos, cx)
                                 .when(dragging && is_dir, |row| row.block_mouse_except_scroll())
@@ -266,15 +282,16 @@ impl Browser {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let count = match self.columns.get(&dir) {
-            None | Some(Column::Loading) => {
+            None | Some(Column::Loading { .. }) => {
                 return self.column_frame(dir, width, cx).into_any_element()
             }
             Some(Column::Failed(e)) => {
-                let message = format!("Can't open this folder. {e}");
-                return self.column_message(dir, width, message, cx);
+                let nothing = Nothing::failed(e);
+                return self.column_message(dir, width, nothing, cx);
             }
-            Some(Column::Ready { visible, .. }) if visible.is_empty() => {
-                return self.column_message(dir, width, "Empty folder".into(), cx)
+            Some(Column::Ready { visible, listing }) if visible.is_empty() => {
+                let nothing = Nothing::inside(&dir, !listing.entries.is_empty());
+                return self.column_message(dir, width, nothing, cx);
             }
             Some(Column::Ready { visible, .. }) => visible.len(),
         };
@@ -370,15 +387,24 @@ impl Browser {
                 (label.into_any_element(), cut)
             }
         };
+        let strength = strength(self.ops.is_cut(&entry.path));
         let content = div()
             .gap(px(ROW_GAP))
             .px(px(ROW_PAD))
             .child(
                 self.row_art(entry)
                     .relative()
+                    .opacity(strength)
                     .children(self.cloud_badge(entry, false)),
             )
-            .child(div().flex_1().min_w_0().overflow_hidden().child(name))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .opacity(strength)
+                    .child(name),
+            )
             .when(entry.is_dir, |d| {
                 d.child(line_icon("chevron", CHEVRON, t.fg2))
             });
@@ -391,47 +417,52 @@ impl Browser {
     /// land in the pane's folder, unless the pane shows a search.
     fn preview_column(&self, entry: &Entry, cx: &mut Context<Self>) -> impl IntoElement {
         let t = &self.theme;
-        let kind = file_type(&entry.name).kind;
+        let (max_w, max_h) = match self.thumbs.get(&entry.path, entry.modified) {
+            Some(_) => PREVIEW_ART,
+            None => (PREVIEW_ICON, PREVIEW_ICON),
+        };
+        let (art, art_w, art_h) = self.item_art(entry, max_w, max_h);
+        let fact = |text: String| div().text_size(px(12.)).text_color(t.fg2).child(text);
         let column = div()
             .flex()
             .flex_col()
             .flex_none()
             .items_center()
+            .justify_center()
+            .overflow_hidden()
             .w(px(PREVIEW_W))
             .h_full()
             .px(px(20.))
-            .py(px(24.))
+            .pb(px(24.))
             .gap(px(4.))
             .text_center()
             .when(cx.has_active_drag(), |d| d.block_mouse_except_scroll())
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .h(px(160.))
+                    .flex_none()
                     .mb(px(12.))
-                    .child(self.entry_art(entry, 160., ArtStyle::Large)),
+                    .w(px(art_w))
+                    .h(px(art_h))
+                    .child(art),
             )
+            // As wide as its text, so the column centers it.
             .child(
                 div()
-                    .w_full()
-                    .text_size(px(13.))
+                    .max_w_full()
+                    .text_size(px(NAME_SIZE))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(entry.name.clone()),
             )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(t.fg2)
-                    .child(format!("{kind}, {}", format::size(entry.size))),
-            )
-            .children(entry.modified.map(|m| {
-                div()
-                    .text_size(px(12.))
-                    .text_color(t.fg2)
-                    .child(format!("Modified {}", format::date(m)))
-            }));
+            .child(fact(if entry.broken {
+                entry.kind().into()
+            } else {
+                format!("{}, {}", entry.kind(), format::size(entry.size))
+            }))
+            .children(
+                entry
+                    .modified
+                    .map(|m| fact(format!("Modified {}", format::date(m)))),
+            );
         self.background_drop_target(column, t.ring, cx)
     }
 }
@@ -440,4 +471,31 @@ impl Browser {
 /// column, so rows keep their IDs as the pane moves along the chain.
 fn column_list_id(dir: &Path) -> ElementId {
     ElementId::Name(format!("column:{}", dir.display()).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_columns_near_the_view_are_drawn() {
+        // Ten ancestors and the pane's folder, 200 px each, in 600 px.
+        let layout = Layout {
+            ancestors: vec![PathBuf::new(); 10],
+            trailing: Trailing::None,
+            width: px(200.),
+        };
+        let view = px(600.);
+        let drawn = |scrolled: f32| -> Vec<usize> {
+            (0..10)
+                .filter(|&i| layout.in_view(i, px(scrolled), view))
+                .collect()
+        };
+        assert_eq!(drawn(0.), [0, 1, 2, 3]);
+        assert_eq!(drawn(700.), [2, 3, 4, 5, 6, 7]);
+        // Scrolled to the end: 8 and 9 show beside the pane's folder.
+        assert_eq!(drawn(1600.), [7, 8, 9]);
+        // An offset left over from a longer chain is pulled back first.
+        assert_eq!(drawn(9000.), [7, 8, 9]);
+    }
 }

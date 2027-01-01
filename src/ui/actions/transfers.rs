@@ -4,17 +4,20 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, relative, Context, Div, FontWeight, KeyDownEvent, Stateful, Window,
+    div, prelude::*, px, relative, Context, Div, Hsla, KeyDownEvent, Pixels, Stateful, Window,
 };
-use lark::ops::{Drive, Taken};
+use lark::ops::{ConflictOptions, Control, Drive};
 
 use super::queue::Transfer;
-use super::{folder_name, Browser, Conflict};
+use super::{Browser, Conflict};
 use crate::browse::format;
 use crate::ui::{
     scroll,
-    widgets::controls::STRONG,
-    widgets::{body_text, tip},
+    theme::Theme,
+    widgets::controls::{glass_checkbox, Check, STRONG},
+    widgets::icon_button::icon_button,
+    widgets::text_button::{danger_text_button, text_button},
+    widgets::{body_text, line_icon, tip},
 };
 
 pub(super) struct Flash {
@@ -59,6 +62,14 @@ impl Browser {
         self.drive_for(transfer.resolved_dest.as_deref()?)
     }
 
+    /// Whether job `id` shows its progress, in the queue or on a drive.
+    pub(super) fn job_on_screen(&self, id: u64) -> bool {
+        let job = self.ops.jobs.iter().find(|job| job.id == id);
+        self.tabs[self.tab].queue
+            || job.is_some_and(|job| self.transfer_drive(&job.transfer).is_some())
+    }
+
+    /// Only a job on screen has progress left to glide. See `Job::sample`.
     pub(in crate::ui) fn advance_transfers(&mut self, window: &mut Window, cx: &Context<Self>) {
         for job in self.ops.jobs.iter_mut() {
             job.progress.tick(window, cx);
@@ -159,149 +170,147 @@ impl Browser {
             return None;
         }
         Some(
-            div()
-                .id("queue-link")
-                .tab_index(0)
+            text_button("queue-link", job.transfer.what.clone(), &self.theme)
                 .occlude()
-                .flex_none()
-                .px(px(6.))
-                .py(px(4.))
-                .rounded(px(5.))
-                .hover(|s| s.bg(self.theme.hover))
-                .focus(|s| s.underline())
-                .text_size(px(13.))
-                .child(job.transfer.what.clone())
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_queue(cx))),
         )
     }
 
-    pub(in crate::ui) fn render_queue(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The queue, in a tile whose header ends at `bottom` in the window.
+    pub(in crate::ui) fn render_queue(
+        &self,
+        bottom: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let t = &self.theme;
         let heading = |text: String| {
             div()
-                .mt(px(8.))
-                .mb(px(18.))
+                .min_w_0()
                 .text_size(px(15.))
                 .line_height(px(20.))
                 .font_weight(STRONG)
                 .child(text)
         };
-        let button = |id: u64, label: &'static str| {
-            div()
-                .id((label, id))
-                .tab_index(0)
-                .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
-                    window.prevent_default()
-                })
-                .flex()
-                .items_center()
-                .h(px(30.))
-                .px(px(9.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .rounded(px(5.))
-                .focus(|s| s.underline())
-                .hover(|s| s.bg(t.hover))
-                .child(label)
-        };
-        let jobs = self.ops.jobs.iter().map(|job| {
+        let mut jobs = Vec::new();
+        for job in self.ops.jobs.iter() {
             let id = job.id;
             let control = &job.control;
             let paused = control.is_paused();
             let conflict = control.taken();
+            let phase = Phase::of(job.is_waiting(), control);
             let file = control
                 .current()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| job.transfer.first.clone());
             let dest = &job.transfer.dest;
-            let name = self
+            let place = self
                 .drives
                 .iter()
                 .find(|d| d.mount.as_ref() == Some(dest))
-                .map_or_else(|| folder_name(dest), |d| d.name.clone());
-            let title = format!("{} to {name}", job.transfer.what);
-            let mut controls = div().flex().flex_wrap().gap(px(4.)).mt(px(22.)).ml(px(-8.));
-            if conflict.is_some() {
-                let options = control.conflict_options();
-                for (label, choice, available) in [
-                    ("Keep both", Conflict::KeepBoth, true),
-                    ("Skip", Conflict::Skip, true),
-                    ("Replace", Conflict::Replace, options.replace),
-                    ("Merge", Conflict::Merge, options.merge),
-                ] {
-                    if available {
-                        controls = controls.child(button(id, label).on_click(
-                            cx.listener(move |this, _, _, cx| this.choose_conflict(id, choice, cx)),
-                        ));
-                    }
-                }
-                let checked = job.apply_remaining;
-                controls = controls.child(
-                    div().w_full().child(
-                        button(
-                            id,
-                            if checked {
-                                "✓ Apply to all remaining"
-                            } else {
-                                "Apply to all remaining"
-                            },
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(job) = this.ops.jobs.get_mut(id) {
-                                job.apply_remaining = !job.apply_remaining;
-                                cx.notify();
-                            }
-                        })),
-                    ),
-                );
-            } else if !job.is_waiting() && !control.is_cancelled() {
-                controls = controls.child(
-                    button(id, if paused { "Resume" } else { "Pause" }).on_click(
-                        cx.listener(move |this, _, _, cx| this.pause_job(id, !paused, cx)),
-                    ),
-                );
-            }
-            controls = controls.child(
-                button(id, "Cancel")
-                    .on_click(cx.listener(move |this, _, _, cx| this.cancel_job(id, cx))),
-            );
-            div()
-                .flex_none()
-                .mb(px(18.))
-                .child(heading(title))
-                .child(if let Some(taken) = conflict {
-                    div().child(body_text(("conflict", id), conflict_detail(&taken), t))
-                } else {
+                .map_or_else(|| format::file_name(dest), |d| d.name.clone());
+            let title = format!("{} to {place}", job.transfer.what);
+            let cancel = (!control.is_cancelled()).then(|| {
+                text_button(("Cancel", id), "Cancel", t)
+                    .on_click(cx.listener(move |this, _, _, cx| this.cancel_job(id, cx)))
+            });
+            let (icon, color) = phase.mark(t);
+            let body = match conflict.filter(|_| phase == Phase::Asking) {
+                Some(taken) => {
+                    let dests = [Some(dest), job.transfer.resolved_dest.as_ref()];
+                    let detail = conflict_detail(&taken, dests, &place);
                     div()
                         .flex()
-                        .items_center()
+                        .flex_col()
                         .gap(px(12.))
+                        .max_w(px(PROMPT_W))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(file),
+                                .id(("taken", id))
+                                .tooltip(tip(taken.display().to_string(), t))
+                                .child(body_text(("conflict", id), detail, t)),
                         )
-                        .child(div().flex_none().text_color(t.fg2).children(job.status()))
-                })
-                .child(
-                    div()
-                        .mt(px(12.))
-                        .h(px(3.))
-                        .rounded(px(2.))
-                        .bg(t.line)
+                        .child(self.conflict_answers(id, control.conflict_options(), cx))
                         .child(
                             div()
-                                .h_full()
-                                .w(relative(job.progress.value()))
-                                .rounded(px(2.))
-                                .bg(t.accent),
-                        ),
-                )
-                .child(controls)
-        });
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(self.apply_remaining(id, job.apply_remaining, cx))
+                                .children(cancel),
+                        )
+                }
+                None => {
+                    let pause = (!job.is_waiting() && !control.is_cancelled()).then(|| {
+                        let label = if paused { "Resume" } else { "Pause" };
+                        text_button((label, id), label, t).on_click(
+                            cx.listener(move |this, _, _, cx| this.pause_job(id, !paused, cx)),
+                        )
+                    });
+                    let bar = if phase == Phase::Running {
+                        t.accent
+                    } else {
+                        t.fg2
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(12.))
+                                .text_color(t.glass_fg2)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(file),
+                                )
+                                .child(div().flex_none().text_color(t.fg).children(job.status())),
+                        )
+                        .child(
+                            div().h(px(4.)).rounded_full().bg(t.line).child(
+                                div()
+                                    .h_full()
+                                    .w(relative(job.progress.value()))
+                                    .rounded_full()
+                                    .bg(bar),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(6.))
+                                .pt(px(4.))
+                                .children(pause)
+                                .children(cancel),
+                        )
+                }
+            };
+            jobs.push(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap(px(10.))
+                    .pb(px(28.))
+                    .child(div().pt(px(2.)).child(line_icon(icon, 16., color)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(8.))
+                            .child(heading(title))
+                            .child(body),
+                    ),
+            );
+        }
         let body = div()
             .id("queue-body")
             .when(
@@ -312,8 +321,7 @@ impl Browser {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .px(px(24.))
-            .pt(px(4.))
+            .px(px(20.))
             .pb(px(20.))
             .when(
                 self.ops.jobs.iter().next().is_none() && self.ops.flashes.is_empty(),
@@ -330,27 +338,27 @@ impl Browser {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .mb(px(8.))
-                    .child(div().child(body_text(
+                    .gap(px(10.))
+                    .min_h(px(28.))
+                    .mb(px(12.))
+                    .child(line_icon("check", 16., t.fg2))
+                    .child(div().flex_1().min_w_0().child(body_text(
                         ("transfer-feedback", flash.id),
                         flash.text.clone(),
                         t,
                     )))
                     .when_some(flash.undo, |row, order| {
-                        row.child(button(order, "Undo").on_click(cx.listener(
-                            move |this, _, window, cx| {
+                        row.child(text_button(("queue-undo", order), "Undo", t).on_click(
+                            cx.listener(move |this, _, window, cx| {
                                 window.focus(&this.files_focus);
                                 this.undo_order(order, cx);
-                            },
-                        )))
+                            }),
+                        ))
                     })
             }))
             .children(jobs);
         div()
             .id("queue-tile")
-            .group("queue")
             .size_full()
             .flex()
             .flex_col()
@@ -363,41 +371,112 @@ impl Browser {
                     cx.stop_propagation();
                 }
             }))
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .flex_none()
-                    .h(px(40.))
-                    .pt(px(10.))
-                    .pr(px(10.))
-                    .child(
-                        self.row_button("queue-close".into(), "close", 18.)
-                            .tab_index(0)
-                            .opacity(0.)
-                            .group_hover("queue", |s| s.opacity(1.))
-                            .focus(|s| s.opacity(1.).bg(t.hover))
-                            .tooltip(tip("Close queue", t))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_queue(cx);
-                                window.focus(&this.files_focus);
-                            })),
-                    ),
-            )
+            .child(self.queue_header(bottom, cx))
             .child(scroll::vertical(body, None, t.fg2))
     }
 }
 
-/// Longest conflicting name shown before its middle is cut.
-const NAME_MAX: usize = 32;
+/// Where a job stands in the queue, told apart by its mark and the color of
+/// its bar.
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Waiting,
+    Running,
+    Paused,
+    /// Needs an answer about a taken name.
+    Asking,
+    Stopping,
+}
 
-/// "“a.txt” already exists here" or "“a.txt” and 2 others already exist here".
-fn conflict_detail(taken: &Taken) -> String {
-    let name = format::shorten(&taken.first.to_string_lossy(), NAME_MAX);
-    match taken.count.saturating_sub(1) {
-        0 => format!("“{name}” already exists here"),
-        1 => format!("“{name}” and 1 other already exist here"),
-        others => format!("“{name}” and {others} others already exist here"),
+impl Phase {
+    fn of(waiting: bool, control: &Control) -> Self {
+        if control.is_cancelled() {
+            Phase::Stopping
+        } else if waiting {
+            Phase::Waiting
+        } else if control.taken().is_some() {
+            Phase::Asking
+        } else if control.is_paused() {
+            Phase::Paused
+        } else {
+            Phase::Running
+        }
+    }
+
+    fn mark(self, t: &Theme) -> (&'static str, Hsla) {
+        match self {
+            Phase::Waiting => ("recent", t.fg2),
+            Phase::Running => ("play", t.accent),
+            Phase::Paused => ("pause", t.fg),
+            Phase::Asking => ("cloud-error", t.glass_error()),
+            Phase::Stopping => ("close", t.fg2),
+        }
+    }
+}
+
+/// The most room a conflict's question takes in a wide tile.
+const PROMPT_W: f32 = 320.;
+/// Longest conflicting path shown before its middle is cut.
+const PATH_MAX: usize = 48;
+
+/// What is in the way, as its path from one of `dests`, the folder the files
+/// go to as given and as resolved. `place` names that folder.
+fn conflict_detail(taken: &Path, dests: [Option<&PathBuf>; 2], place: &str) -> String {
+    let inside = dests
+        .into_iter()
+        .flatten()
+        .find_map(|dest| taken.strip_prefix(dest).ok());
+    let path = inside.map_or_else(
+        || format::file_name(taken),
+        |path| path.display().to_string(),
+    );
+    let path = format::shorten(&path, PATH_MAX);
+    format!("“{path}” already exists in “{place}”")
+}
+
+impl Browser {
+    /// What can be done about a taken name, sharing one line. Replace comes
+    /// last, in red.
+    fn conflict_answers(
+        &self,
+        id: u64,
+        options: ConflictOptions,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = &self.theme;
+        let answer = |button: Stateful<Div>, choice| {
+            button
+                .flex_auto()
+                .px(px(4.))
+                .on_click(cx.listener(move |this, _, _, cx| this.choose_conflict(id, choice, cx)))
+        };
+        let plain =
+            |label: &'static str, choice| answer(text_button((label, id), label, t), choice);
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .child(plain("Keep both", Conflict::KeepBoth))
+            .child(plain("Skip", Conflict::Skip))
+            .when(options.merge, |d| d.child(plain("Merge", Conflict::Merge)))
+            .when(options.replace, |d| {
+                let button = danger_text_button(("Replace", id), "Replace", t);
+                d.child(answer(button, Conflict::Replace))
+            })
+    }
+
+    /// The check box that gives the next answer to every later conflict.
+    fn apply_remaining(&self, id: u64, on: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = if on { Check::On } else { Check::Off };
+        let label = Some("Apply to all remaining".into());
+        glass_checkbox(("apply-remaining", id), state, label, &self.theme).on_click(cx.listener(
+            move |this, _, _, cx| {
+                if let Some(job) = this.ops.jobs.get_mut(id) {
+                    job.apply_remaining = !job.apply_remaining;
+                    cx.notify();
+                }
+            },
+        ))
     }
 }
 
@@ -405,19 +484,6 @@ impl Browser {
     /// Failures need room for paths and stay actionable after a notice expires.
     pub(in crate::ui) fn render_failures(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = &self.theme;
-        let button = |id: u64, label: &'static str| {
-            div()
-                .id((label, id))
-                .tab_index(0)
-                .flex_none()
-                .px(px(6.))
-                .py(px(4.))
-                .rounded(px(5.))
-                .focus(|d| d.underline())
-                .hover(|s| s.bg(t.hover))
-                .font_weight(STRONG)
-                .child(label)
-        };
         div()
             .id("failures")
             .absolute()
@@ -443,16 +509,16 @@ impl Browser {
                     .occlude()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .px(px(12.))
+                    .gap(px(10.))
+                    .pl(px(12.))
+                    .pr(px(8.))
                     .py(px(10.))
-                    .rounded(px(6.))
+                    .rounded(px(8.))
                     .bg(t.window_bg)
-                    .shadow(crate::ui::surface::float(t))
-                    .border_1()
-                    .border_color(t.line)
+                    .shadow(crate::ui::menu::floating(t))
                     .text_size(px(13.))
                     .tooltip(tip(failure.text.clone(), t))
+                    .child(line_icon("cloud-error", 16., t.error))
                     .child(
                         div()
                             .flex_1()
@@ -462,12 +528,11 @@ impl Browser {
                             .child(body_text("failure-text", failure.text.clone(), t)),
                     )
                     .child(
-                        button(id, failure.label)
+                        text_button(("retry", id), failure.label, t)
                             .on_click(cx.listener(move |this, _, _, cx| this.retry(id, cx))),
                     )
                     .child(
-                        button(id, "×")
-                            .text_color(t.fg2)
+                        icon_button("dismiss", "close", true, t)
                             .tooltip(tip("Dismiss", t))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.ops.failed.retain(|f| f.id != id);
@@ -514,23 +579,18 @@ mod tests {
     }
 
     #[test]
-    fn conflict_detail_names_the_first_taken_file() {
-        let detail = |first: &str, count| {
-            conflict_detail(&Taken {
-                first: first.into(),
-                count,
-            })
-        };
-        assert_eq!(detail("a.txt", 1), "“a.txt” already exists here");
-        assert_eq!(detail("a.txt", 2), "“a.txt” and 1 other already exist here");
+    fn a_conflict_names_the_path_from_the_destination() {
+        let (given, real) = (PathBuf::from("/link"), PathBuf::from("/media/Archive"));
+        let says =
+            |taken: &str| conflict_detail(Path::new(taken), [Some(&given), Some(&real)], "Archive");
+        assert_eq!(says("/link/a.txt"), "“a.txt” already exists in “Archive”");
+        // Inside merged folders the name alone could be any of several files.
         assert_eq!(
-            detail("a.txt", 4),
-            "“a.txt” and 3 others already exist here"
+            says("/media/Archive/Trip/2026/a.txt"),
+            "“Trip/2026/a.txt” already exists in “Archive”"
         );
-        let long = detail("Screenshot 2026-12-09 at 10.42.17 in the morning.png", 3);
-        assert_eq!(
-            long,
-            "“Screenshot 2026-12-09 at…ing.png” and 2 others already exist here"
-        );
+        let long =
+            says("/link/Screenshots/2026/Screenshot 2026-12-09 at 10.42.17 in the morning.png");
+        assert!(long.contains('…') && long.ends_with("ing.png” already exists in “Archive”"));
     }
 }

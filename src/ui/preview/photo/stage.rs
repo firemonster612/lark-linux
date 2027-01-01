@@ -12,10 +12,14 @@ use gpui::{
 use super::edit::{self, Grip};
 use super::marks::{self, Cmd, Label, Mark, Pt, Shape, Tool};
 use super::{atlas, export, resolve, Drag, Hover, Photo, TexKey, View};
+use crate::ui::preview::viewer_bar::FRAME_R;
+use crate::ui::surface;
 use crate::ui::widgets::body_text;
 
 /// Side of a magnifier texture at most. Larger lenses are drawn scaled up.
 const LENS_TEXTURE_PX: u32 = 768;
+/// The same while the lens moves and every move redraws it.
+const MOVING_LENS_PX: u32 = 256;
 const GRIP_SIDE: f32 = 10.;
 const ZOOM_KNOB: Rgb8 = (0x30, 0xa4, 0x6c);
 
@@ -59,6 +63,7 @@ impl Photo {
             super::State::Failed(e) => Some((e.clone(), true)),
             super::State::Ready(_) => None,
         };
+        self.want_original(window.scale_factor(), cx);
         let surface = self.surface(window);
         let field = self.text_field_at();
         let hint = self.hint();
@@ -155,10 +160,10 @@ impl Photo {
                         .px(px(8.))
                         .flex()
                         .items_center()
-                        .rounded(px(7.))
-                        .bg(t.toast_bg)
+                        .rounded(px(5.))
+                        .bg(t.window_bg)
                         .border_1()
-                        .border_color(t.accent)
+                        .border_color(t.focus)
                         .text_size(px(13.))
                         .text_color(t.fg)
                         .cursor(CursorStyle::IBeam)
@@ -196,10 +201,9 @@ impl Photo {
                                     .max_w(px(560.))
                                     .px(px(12.))
                                     .py(px(5.))
-                                    .rounded(px(8.))
-                                    .bg(t.toast_bg)
-                                    .border_1()
-                                    .border_color(t.popup_border)
+                                    .rounded(px(5.))
+                                    .bg(t.window_bg)
+                                    .shadow(surface::raise(t))
                                     .text_size(px(12.))
                                     .text_color(if error { t.error } else { t.fg })
                                     .truncate()
@@ -283,7 +287,7 @@ impl Photo {
         let (texture, img, image) = (
             picture.texture.clone(),
             picture.dims(),
-            picture.image.clone(),
+            picture.pixels().cloned(),
         );
         let view = self.current_view()?;
         let scale = window.scale_factor();
@@ -295,32 +299,39 @@ impl Photo {
             .chain(draft.as_ref())
             .cloned()
             .collect();
-        let redactions: Arc<[_]> = marks.iter().filter_map(Mark::redaction).collect();
+        let redactions: Vec<_> = marks.iter().filter_map(Mark::redaction).collect();
+        let moving = match self.drag {
+            Some(Drag::Shape { index, .. }) => Some(index),
+            Some(Drag::Draw(_)) => Some(self.history.marks.len()),
+            _ => None,
+        };
         let items = marks
             .iter()
-            .map(|m| Item {
+            .enumerate()
+            .map(|(i, m)| Item {
                 lens: match m.shape {
                     Shape::Lens {
                         center,
                         radius,
                         zoom,
                     } => {
+                        let most = if moving == Some(i) {
+                            MOVING_LENS_PX
+                        } else {
+                            LENS_TEXTURE_PX
+                        };
+                        // Steps of two, so zooming seldom needs a new one.
                         let side = (2. * radius * view.zoom * scale).ceil() as u32;
-                        let side = side.clamp(16, LENS_TEXTURE_PX);
+                        let side = side.clamp(16, most).next_power_of_two().min(most);
+                        let hidden = export::redactions_in(&redactions, center, radius, zoom);
                         let key = [center.x, center.y, radius, zoom].map(f32::to_bits);
-                        let key = TexKey::Lens(
-                            [key[0], key[1], key[2], key[3], side],
-                            redactions.clone(),
-                        );
+                        let key =
+                            TexKey::Lens([key[0], key[1], key[2], key[3], side], hidden.clone());
+                        let image = image.as_ref();
                         self.textures
                             .get(key, || {
                                 atlas::texture(export::lens_pixels(
-                                    &image,
-                                    &redactions,
-                                    center,
-                                    radius,
-                                    zoom,
-                                    side,
+                                    image?, &hidden, center, radius, zoom, side,
                                 ))
                             })
                             .map(|t| (center, radius, t))
@@ -405,7 +416,7 @@ impl Surface {
             // The saved copy ends at the picture's edges, so marks do too.
             window.with_content_mask(Some(ContentMask { bounds: picture }), |window| {
                 window
-                    .paint_image(picture, Corners::default(), self.texture, 0, false)
+                    .paint_image(picture, Corners::all(px(FRAME_R)), self.texture, 0, false)
                     .ok();
                 for item in self.items {
                     if let Some(redaction) = item.redaction {

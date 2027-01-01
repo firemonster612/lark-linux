@@ -1,12 +1,15 @@
 //! The desktop's network services, the only code here that runs programs.
 //! Lark never talks to a server itself: KIOFuse or GVFS mounts it as a local
 //! folder, and asks for any password through the desktop's own dialogs or
-//! keyring. Discovery reads what GVFS or Avahi already found on the local
+//! keyring. USB phones mount the same way. Discovery reads what GVFS or Avahi already found on the local
 //! network; nothing here probes hosts. Every function blocks.
 
 use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
+
+use zbus::blocking::{connection::Builder, Proxy};
 
 use super::address::{Address, Protocol};
 
@@ -17,6 +20,8 @@ pub type Run<'a> = &'a dyn Fn(&str, &[&str]) -> io::Result<Output>;
 pub fn run(program: &str, args: &[&str]) -> io::Result<Output> {
     Command::new(program)
         .args(args)
+        // `gio` translates the labels this module reads.
+        .env("LC_ALL", "C.UTF-8")
         .stdin(Stdio::null())
         .output()
 }
@@ -33,16 +38,33 @@ pub struct Mount {
     pub backend: Backend,
 }
 
+/// Asks KIOFuse for the folder of a URL, as `mount_url` does. Tests pass a fake.
+pub type MountUrl<'a> = &'a dyn Fn(&str) -> zbus::Result<String>;
+
+/// KIOFuse's `mountUrl`, with room for the user to answer a password dialog.
+pub fn mount_url(url: &str) -> zbus::Result<String> {
+    let bus = Builder::session()?
+        .method_timeout(Duration::from_secs(600))
+        .build()?;
+    Proxy::new(
+        &bus,
+        "org.kde.KIOFuse",
+        "/org/kde/KIOFuse",
+        "org.kde.KIOFuse.VFS",
+    )?
+    .call("mountUrl", &(url,))
+}
+
 /// Mounts `address` and returns its local folder. KIOFuse comes first, as on
 /// Plasma; GVFS is used only when KIOFuse is not installed.
-pub fn mount(address: &Address, run: Run) -> Result<Mount, String> {
-    if let Some(result) = kiofuse(address, run) {
+pub fn mount(address: &Address, mount_url: MountUrl, run: Run) -> Result<Mount, String> {
+    if let Some(result) = kiofuse(address.as_str(), mount_url) {
         return result.map(|path| Mount {
             path,
             backend: Backend::KioFuse,
         });
     }
-    gvfs(address, run).map(|path| Mount {
+    gvfs(&address.gio(), run).map(|path| Mount {
         path,
         backend: Backend::Gvfs,
     })
@@ -59,71 +81,40 @@ pub fn unmount(address: &Address, run: Run) -> Result<(), String> {
     }
 }
 
-/// `None` when KIOFuse is not available.
-fn kiofuse(address: &Address, run: Run) -> Option<Result<PathBuf, String>> {
-    const ARGS: [&str; 10] = [
-        "call",
-        "--session",
-        // Room for the user to answer the desktop's password dialog.
-        "--timeout",
-        "600",
-        "--dest",
-        "org.kde.KIOFuse",
-        "--object-path",
-        "/org/kde/KIOFuse",
-        "--method",
-        "org.kde.KIOFuse.VFS.mountUrl",
-    ];
-    let mut args = ARGS.to_vec();
-    args.push(address.as_str());
-    let out = run("gdbus", &args).ok()?;
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if stderr.contains("ServiceUnknown") || stderr.contains("NameHasNoOwner") {
-        return None;
-    }
-    if !out.status.success() {
-        // `GDBus.Error:org.kde.KIOFuse.VFS.Error.CouldNotMount: why`
-        let why = stderr
-            .rsplit_once("GDBus.Error:")
-            .map_or(&*stderr, |(_, e)| e);
-        let why = why.split_once(": ").map_or(why, |(_, e)| e);
-        return Some(Err(why.trim().to_string()));
-    }
-    Some(
-        gvariant_string(&String::from_utf8_lossy(&out.stdout))
-            .map(PathBuf::from)
-            .ok_or_else(|| "KIOFuse gave no folder".to_string()),
-    )
+/// Mounts `url` through KIOFuse. `None` when it is not installed.
+pub fn kiofuse(url: &str, mount_url: MountUrl) -> Option<Result<PathBuf, String>> {
+    Some(match mount_url(url) {
+        Ok(path) => Some(PathBuf::from(path))
+            .filter(|p| p.is_absolute() && p.is_dir())
+            .ok_or_else(|| "KIOFuse gave no folder".into()),
+        Err(zbus::Error::MethodError(name, why, _)) => match name.as_str() {
+            "org.freedesktop.DBus.Error.ServiceUnknown"
+            | "org.freedesktop.DBus.Error.NameHasNoOwner" => return None,
+            name => Err(why.unwrap_or_else(|| name.into())),
+        },
+        Err(e) => Err(e.to_string()),
+    })
 }
 
-/// The string in gdbus's one-string reply, `('/path',)`.
-fn gvariant_string(reply: &str) -> Option<String> {
-    let inner = reply.trim().strip_prefix('(')?.strip_suffix(",)")?;
-    let quote = inner.chars().next().filter(|q| *q == '\'' || *q == '"')?;
-    let body = inner.strip_prefix(quote)?.strip_suffix(quote)?;
-    let mut out = String::new();
-    let mut chars = body.chars();
-    while let Some(c) = chars.next() {
-        out.push(if c == '\\' { chars.next()? } else { c });
-    }
-    Some(out)
-}
-
-fn gvfs(address: &Address, run: Run) -> Result<PathBuf, String> {
-    let url = address.gio();
+/// Mounts `url` through GVFS.
+pub fn gvfs(url: &str, run: Run) -> Result<PathBuf, String> {
     // Mounting fails when the location is already mounted, so the local
-    // path decides.
-    let mounted = run("gio", &["mount", &url]);
-    let info = run("gio", &["info", "-a", "standard::name", &url]);
-    let local = info.ok().filter(|o| o.status.success()).and_then(|o| {
-        String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .find_map(|l| l.strip_prefix("local path: ").map(PathBuf::from))
-    });
+    // path decides. GVFS may have escaped or renamed it.
+    let mounted = run("gio", &["mount", url]);
+    let info = run("gio", &["info", "-a", "standard::name", url]);
+    let local = info
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .find_map(|l| l.strip_prefix("local path: ").map(PathBuf::from))
+        })
+        .filter(|p| p.is_absolute() && p.is_dir());
     match (local, mounted) {
         (Some(path), _) => Ok(path),
         (None, Err(e)) if e.kind() == io::ErrorKind::NotFound => {
-            Err("Connecting to servers needs kio-fuse or GVFS".into())
+            Err("Connecting needs kio-fuse or GVFS".into())
         }
         (None, Err(e)) => Err(e.to_string()),
         (None, Ok(out)) if out.status.success() => {
@@ -305,48 +296,82 @@ mod tests {
     }
 
     #[test]
+    fn programs_answer_in_english() {
+        let out = super::run("sh", &["-c", "echo $LC_ALL"]).unwrap();
+        assert_eq!(out.stdout, b"C.UTF-8\n");
+    }
+
+    /// The error reply `name` from the bus or KIOFuse.
+    fn refused(name: &str, why: &str) -> zbus::Result<String> {
+        let call = zbus::Message::method_call("/", "mountUrl")?.build(&())?;
+        Err(zbus::Error::MethodError(
+            name.to_string().try_into()?,
+            Some(why.into()),
+            call,
+        ))
+    }
+
+    fn no_kiofuse(_: &str) -> zbus::Result<String> {
+        refused("org.freedesktop.DBus.Error.ServiceUnknown", "nope")
+    }
+
+    #[test]
     fn kiofuse_mounts_first() {
-        let (run, calls) = fake(|_, _| out(0, "('/run/user/1/kio-fuse-x/smb/nas/it\\'s',)\n", ""));
-        let m = mount(&addr("smb://nas/it's"), &run).unwrap();
+        let (run, calls) = fake(|_, _| missing());
+        let answer = |url: &str| {
+            assert_eq!(url, "smb://nas/it's");
+            Ok("/usr".into())
+        };
+        let m = mount(&addr("smb://nas/it's"), &answer, &run).unwrap();
         assert_eq!(m.backend, Backend::KioFuse);
-        assert_eq!(m.path, PathBuf::from("/run/user/1/kio-fuse-x/smb/nas/it's"));
-        let calls = calls.borrow();
-        assert_eq!(calls.len(), 1);
-        assert!(
-            calls[0].ends_with("org.kde.KIOFuse.VFS.mountUrl smb://nas/it's"),
-            "{}",
-            calls[0]
-        );
+        assert_eq!(m.path, PathBuf::from("/usr"));
+        assert!(calls.borrow().is_empty());
     }
 
     #[test]
     fn kiofuse_errors_are_reported_without_falling_back() {
-        let err = "Error: GDBus.Error:org.kde.KIOFuse.VFS.Error.CouldNotMount: User canceled.\n";
-        let (run, calls) = fake(|_, _| out(1, "", err));
-        assert_eq!(
-            mount(&addr("smb://nas/x"), &run),
-            Err("User canceled.".into())
-        );
-        assert_eq!(calls.borrow().len(), 1);
+        let (run, calls) = fake(|_, _| missing());
+        let canceled =
+            |_: &str| refused("org.kde.KIOFuse.VFS.Error.CouldNotMount", "User canceled.");
+        let no_folder = |_: &str| Ok("/nonexistent/mount".into());
+        for (answer, error) in [
+            (&canceled as MountUrl, "User canceled."),
+            (&no_folder, "KIOFuse gave no folder"),
+        ] {
+            let result = mount(&addr("smb://nas/x"), answer, &run);
+            assert_eq!(result, Err(error.into()));
+        }
+        assert!(calls.borrow().is_empty());
     }
 
     #[test]
     fn falls_back_to_gvfs_without_kiofuse() {
-        let unknown = "Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: nope";
-        let (run, calls) = fake(|p, a| match (p, a[0]) {
-            ("gdbus", _) => out(1, "", unknown),
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dav:host=h");
+        std::fs::create_dir(&path).unwrap();
+        let info = format!("display name: x\nlocal path: {}\n", path.display());
+        let (run, calls) = fake(move |p, a| match (p, a[0]) {
             ("gio", "mount") => out(2, "", "gio: dav://h/x: Location is already mounted\n"),
-            ("gio", "info") => out(
-                0,
-                "display name: x\nlocal path: /run/user/1/gvfs/dav:host=h\n",
-                "",
-            ),
+            ("gio", "info") => out(0, &info, ""),
             _ => missing(),
         });
-        let m = mount(&addr("webdav://h/x"), &run).unwrap();
+        let m = mount(&addr("webdav://h/x"), &no_kiofuse, &run).unwrap();
         assert_eq!(m.backend, Backend::Gvfs);
-        assert_eq!(m.path, PathBuf::from("/run/user/1/gvfs/dav:host=h"));
-        assert!(calls.borrow()[1].ends_with("mount dav://h/x"));
+        assert_eq!(m.path, path);
+        assert!(calls.borrow()[0].ends_with("mount dav://h/x"));
+    }
+
+    #[test]
+    fn gvfs_needs_an_absolute_folder() {
+        for path in ["../x", "/nonexistent/mount"] {
+            let (run, _) = fake(move |_, a| match a[0] {
+                "info" => out(0, &format!("local path: {path}\n"), ""),
+                _ => out(0, "", ""),
+            });
+            assert!(gvfs("mtp://phone/", &run)
+                .unwrap_err()
+                .contains("no local folder"));
+        }
     }
 
     #[test]
@@ -360,7 +385,7 @@ mod tests {
             ("gio", _) => out(1, "", ""),
             _ => missing(),
         });
-        assert!(mount(&addr("smb://nas/"), &run)
+        assert!(mount(&addr("smb://nas/"), &no_kiofuse, &run)
             .unwrap_err()
             .contains("kio-fuse"));
 
@@ -369,10 +394,13 @@ mod tests {
             ("gio", _) => out(1, "", ""),
             _ => missing(),
         });
-        assert_eq!(mount(&addr("smb://nas/"), &run), Err("Host is down".into()));
+        assert_eq!(
+            mount(&addr("smb://nas/"), &no_kiofuse, &run),
+            Err("Host is down".into())
+        );
 
         let (run, _) = fake(|_, _| missing());
-        assert!(mount(&addr("smb://nas/"), &run)
+        assert!(mount(&addr("smb://nas/"), &no_kiofuse, &run)
             .unwrap_err()
             .contains("needs"));
     }

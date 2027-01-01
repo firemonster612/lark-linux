@@ -18,14 +18,14 @@ use super::actions::{
 };
 use super::menu::{
     CopyToOther, MenuChoose, MenuClose, MenuDown, MenuEnd, MenuHome, MenuLeft, MenuRight, MenuUp,
-    MoveToOther, OpenMenu,
+    MoveToOther, OpenMenu, OpenProperties,
 };
 use super::panes::{
     CloseTab, NewTab, NextTab, OpenBeside, PreviousTab, ReopenClosedTab, SelectDesk, ToggleSplit,
 };
 use super::preferences::{
-    PrefsActivate, PrefsClose, PrefsDown, PrefsEnd, PrefsHome, PrefsLeft, PrefsRight,
-    PrefsSwitchArea, PrefsUp,
+    PrefsActivate, PrefsClose, PrefsDown, PrefsEnd, PrefsHome, PrefsLeft, PrefsNextArea,
+    PrefsPreviousArea, PrefsRight, PrefsUp,
 };
 use super::preview::photo::{
     BringForward, DeleteMark, DuplicateMark, RedoMark, SaveCopy, SendBackward, UndoMark,
@@ -129,6 +129,7 @@ pub(super) const ROWS: &[Row] = rows![
     "select-all", "Select all", ["ctrl-a"], FILES, Window, SelectAll;
     "select-all", "Select all", ["ctrl-a"], "BodyText", Window, SelectAll;
     "open-menu", "Open menu", ["shift-f10", "menu"], FILES_NO_SORT, Window, OpenMenu;
+    "properties", "Properties", ["alt-enter"], FILES, Window, OpenProperties;
     "preview", "Preview", ["space"], PREVIEW, Window, TogglePreview;
     "preview", "Preview", ["space"], FILES, Window, TogglePreview;
     "details", "Details", ["ctrl-i"], BROWSER, Window, ToggleInspector;
@@ -209,7 +210,8 @@ pub(super) const ROWS: &[Row] = rows![
     "prefs-right", "Increase or into a section", ["right"], PREFS_KEYS, Settings, PrefsRight;
     "prefs-home", "First setting", ["home"], PREFS_KEYS, Settings, PrefsHome;
     "prefs-end", "Last setting", ["end"], PREFS_KEYS, Settings, PrefsEnd;
-    "prefs-switch", "Sections or settings", ["tab", "shift-tab"], PREFS, Settings, PrefsSwitchArea;
+    "prefs-switch", "Sections, settings or buttons", ["tab"], PREFS, Settings, PrefsNextArea;
+    "prefs-switch-back", "Sections, settings or buttons, backward", ["shift-tab"], PREFS, Settings, PrefsPreviousArea;
     "prefs-activate", "Change setting", ["enter", "space"], PREFS_KEYS, Settings, PrefsActivate;
     "prefs-close", "Close Settings", ["escape", "ctrl-,"], PREFS, Settings, PrefsClose;
     "undo-mark", "Undo mark", ["ctrl-z"], PHOTO, Photo, UndoMark;
@@ -255,10 +257,13 @@ pub(super) fn commands() -> Vec<Command> {
 
 /// The default keys of `id`, each once.
 pub(super) fn defaults(id: &str) -> Vec<&'static str> {
-    commands()
-        .into_iter()
-        .find(|c| c.id == id)
-        .map_or_else(Vec::new, |c| c.defaults)
+    let mut keys = Vec::new();
+    for key in ROWS.iter().filter(|r| r.id == id).flat_map(|r| r.keys) {
+        if !keys.contains(key) {
+            keys.push(*key);
+        }
+    }
+    keys
 }
 
 /// The keys `id` is bound to with `changes`, the user's rebound shortcuts.
@@ -386,14 +391,6 @@ pub(super) fn display(keys: &str) -> String {
     parts.join("+")
 }
 
-/// Several keys as one line, as "F5, Ctrl+R".
-pub(super) fn display_all(keys: &[String]) -> String {
-    keys.iter()
-        .map(|k| display(k))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,7 +445,7 @@ mod tests {
         assert_eq!(display("ctrl-shift-n"), "Ctrl+Shift+N");
         assert_eq!(display("ctrl-,"), "Ctrl+,");
         assert_eq!(display("pagedown"), "Page Down");
-        assert_eq!(display_all(&["f5".into(), "ctrl-r".into()]), "F5, Ctrl+R");
+        assert_eq!(display("f5"), "F5");
     }
 
     #[test]

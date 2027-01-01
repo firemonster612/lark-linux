@@ -50,7 +50,7 @@ pub(super) struct Video {
 /// once `cancel` is set.
 pub(super) fn probe(path: &Path, cancel: &AtomicBool) -> Result<Info, &'static str> {
     let path = local_file(path).ok_or(UNPLAYABLE)?;
-    let mut proc = Proc(
+    let mut proc = Proc(Some(
         helper("ffprobe")
             .args(["-v", "error", "-show_entries"])
             .arg(
@@ -63,8 +63,8 @@ pub(super) fn probe(path: &Path, cancel: &AtomicBool) -> Result<Info, &'static s
             .stdout(Stdio::piped())
             .spawn()
             .map_err(|_| NO_FFMPEG)?,
-    );
-    let stdout = proc.0.stdout.take().ok_or(UNPLAYABLE)?;
+    ));
+    let stdout = proc.child().stdout.take().ok_or(UNPLAYABLE)?;
     // Read on another thread so a full pipe can't stall the wait below.
     let reader = std::thread::spawn(move || {
         let mut out = Vec::new();
@@ -75,7 +75,7 @@ pub(super) fn probe(path: &Path, cancel: &AtomicBool) -> Result<Info, &'static s
     });
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let status = loop {
-        if let Some(status) = proc.0.try_wait().map_err(|_| UNPLAYABLE)? {
+        if let Some(status) = proc.child().try_wait().map_err(|_| UNPLAYABLE)? {
             break status;
         }
         if cancel.load(Ordering::Relaxed) || Instant::now() > deadline {
@@ -189,8 +189,12 @@ pub(super) fn decode(
     }
     cmd.args(["-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"])
         .stdout(Stdio::piped());
-    let mut proc = Proc(cmd.spawn()?);
-    let stdout = proc.0.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    let mut proc = Proc(Some(cmd.spawn()?));
+    let stdout = proc
+        .child()
+        .stdout
+        .take()
+        .ok_or(io::ErrorKind::BrokenPipe)?;
     let (tx, frames) = async_channel::bounded(QUEUE);
     std::thread::Builder::new()
         .name("lark-video".into())
@@ -203,8 +207,8 @@ pub(super) fn decode(
 
 impl Decoder {
     #[cfg(test)]
-    fn pid(&self) -> u32 {
-        self._proc.0.id()
+    fn pid(&mut self) -> u32 {
+        self._proc.child().id()
     }
 }
 
@@ -240,16 +244,25 @@ pub(super) fn play_audio(path: &Path, from: f64, volume: u8) -> io::Result<Proc>
         .arg(volume.min(100).to_string())
         .arg(input(path))
         .spawn()
-        .map(Proc)
+        .map(|child| Proc(Some(child)))
 }
 
-/// A child process that is killed and reaped when dropped.
-pub(super) struct Proc(Child);
+/// A child process that is killed when dropped. A thread reaps it, since one
+/// stuck reading a dead network mount ends only when the read does.
+pub(super) struct Proc(Option<Child>);
+
+impl Proc {
+    fn child(&mut self) -> &mut Child {
+        self.0.as_mut().expect("set until dropped")
+    }
+}
 
 impl Drop for Proc {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            std::thread::spawn(move || child.wait());
+        }
     }
 }
 
@@ -335,8 +348,17 @@ mod tests {
         )
     }
 
-    fn gone(pid: u32) -> bool {
-        !Path::new(&format!("/proc/{pid}")).exists()
+    fn running(pid: u32) -> bool {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    /// Whether the process ends and is reaped within a few seconds.
+    fn ends(pid: u32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while running(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        !running(pid)
     }
 
     fn probe_ok(path: &Path) -> Result<Info, &'static str> {
@@ -438,13 +460,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = clip(dir.path());
         let video = probe_ok(&path).unwrap().video.unwrap();
-        let decoder = decode(&path, video, 0., None).unwrap();
+        let mut decoder = decode(&path, video, 0., None).unwrap();
         let pid = decoder.pid();
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(decoder.frames.len(), QUEUE);
-        assert!(!gone(pid), "ffmpeg should wait, not finish");
+        assert!(running(pid), "ffmpeg should wait, not finish");
         drop(decoder);
-        assert!(gone(pid));
+        assert!(ends(pid));
     }
 
     #[test]
@@ -458,9 +480,9 @@ mod tests {
             "tone.ogg",
             &["-f", "lavfi", "-i", "sine=duration=30"],
         );
-        let proc = play_audio(&tone, 1., 0).unwrap();
-        let pid = proc.0.id();
+        let mut proc = play_audio(&tone, 1., 0).unwrap();
+        let pid = proc.child().id();
         drop(proc);
-        assert!(gone(pid));
+        assert!(ends(pid));
     }
 }

@@ -1,8 +1,10 @@
 //! A photo in the Space preview, with zoom, pan and markup. The original is
-//! decoded off the GPUI thread within the bounds in `export`, shown from a
-//! texture no larger than `atlas::TEXTURE_PX`, and kept at full size for the
-//! magnifiers and for saving. Marks live in source pixel coordinates, so the
-//! saved copy is drawn at the original resolution whatever the zoom was.
+//! decoded off the GPUI thread within the bounds in `export` and shown from a
+//! texture as large as the window. The first mark or a zoom past that texture
+//! decodes it again, to keep its pixels for the magnifiers and saving and to
+//! draw it at up to `atlas::TEXTURE_PX`. Marks live in source pixel
+//! coordinates, so the saved copy is drawn at the original resolution
+//! whatever the zoom was.
 //!
 //! Every mark stays editable: pressing on one with any tool selects it and
 //! drags it, and the selected mark shows handles (`edit::grips`). A new mark
@@ -28,11 +30,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::{
-    actions, div, prelude::*, Bounds, Context, FocusHandle, KeyBinding, NoAction, Pixels, Point,
-    RenderImage, SharedString, Window,
+    actions, div, prelude::*, BackgroundExecutor, Bounds, Context, FocusHandle, KeyBinding,
+    NoAction, Pixels, Point, RenderImage, SharedString, Task, Window,
 };
 use image::RgbaImage;
 
@@ -83,8 +84,7 @@ const LENS_PX: f32 = 80.;
 const DUPLICATE_PX: f32 = 16.;
 const MAX_TEXT_CHARS: usize = 200;
 const LABEL_CACHE: usize = 128;
-/// Textures still drawn when the view closes are freed after this long.
-const RELEASE_DELAY: Duration = Duration::from_millis(250);
+const MIN_TEXTURE_PX: u32 = 1024;
 
 enum State {
     Loading,
@@ -93,13 +93,83 @@ enum State {
 }
 
 struct Picture {
-    image: Arc<RgbaImage>,
+    /// The original's width and height.
+    size: (u32, u32),
+    version: export::Version,
     texture: Arc<RenderImage>,
+    original: Original,
+}
+
+/// The photo's own pixels.
+enum Original {
+    Dropped,
+    Loading {
+        _load: Task<()>,
+    },
+    Ready(Arc<RgbaImage>),
+    /// The file changed or went away since it was shown.
+    Lost,
+}
+
+/// Decoding a photo takes up to a few hundred megabytes, so one is decoded at
+/// a time. A photo that closes while it waits never starts. Reading takes no
+/// turn, so a photo on a slow mount holds up no other.
+async fn decode_in_turn<T: Send + 'static>(
+    executor: &BackgroundExecutor,
+    path: PathBuf,
+    expected: Option<export::Version>,
+    decode: impl FnOnce(export::Source) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    static DECODING: async_lock::Mutex<()> = async_lock::Mutex::new(());
+    let source = executor
+        .spawn(async move { export::read(&path, expected) })
+        .await?;
+    let turn = DECODING.lock().await;
+    executor
+        .spawn(async move {
+            let _turn = turn;
+            decode(source)
+        })
+        .await
 }
 
 impl Picture {
+    /// Blocking: decodes `source` for a window `screen_px` device pixels long.
+    fn open(source: export::Source, screen_px: u32) -> Result<Picture, String> {
+        let image = export::decode(&source)?;
+        let size = (image.width(), image.height());
+        let px = screen_px.clamp(MIN_TEXTURE_PX, atlas::TEXTURE_PX);
+        let image = if size.0.max(size.1) > px {
+            image.thumbnail(px, px)
+        } else {
+            image
+        };
+        Ok(Picture {
+            size,
+            version: source.version,
+            texture: atlas::texture(image.into_rgba8()).ok_or("The image is empty")?,
+            original: Original::Dropped,
+        })
+    }
+
     fn dims(&self) -> (f32, f32) {
-        (self.image.width() as f32, self.image.height() as f32)
+        (self.size.0 as f32, self.size.1 as f32)
+    }
+
+    fn pixels(&self) -> Option<&Arc<RgbaImage>> {
+        match &self.original {
+            Original::Ready(image) => Some(image),
+            _ => None,
+        }
+    }
+
+    /// Whether a larger texture would look sharper at `zoom` device pixels
+    /// per source pixel.
+    fn coarse_at(&self, zoom: f32) -> bool {
+        let texture = self.texture.size(0);
+        let drawn = texture.width.0.max(texture.height.0) as u32;
+        let long = self.size.0.max(self.size.1);
+        drawn < long.min(atlas::TEXTURE_PX) && long as f32 * zoom > drawn as f32 + 1.
     }
 }
 
@@ -149,7 +219,7 @@ enum Picker {
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum TexKey {
     /// Center, radius and zoom bits, the texture's side, and its redactions.
-    Lens([u32; 5], Arc<[marks::Redaction]>),
+    Lens([u32; 5], Vec<marks::Redaction>),
     Label(Label),
 }
 
@@ -182,6 +252,7 @@ pub(in crate::ui) struct Photo {
     focus: FocusHandle,
     notice: Option<Notice>,
     saving: bool,
+    _load: Task<()>,
 }
 
 impl Photo {
@@ -195,22 +266,14 @@ impl Photo {
         path: PathBuf,
         theme: Theme,
         focus: FocusHandle,
+        screen_px: u32,
         cx: &mut Context<Self>,
     ) -> Self {
         let source = path.clone();
-        cx.spawn(async move |this, cx| {
-            let loaded = cx
-                .background_executor()
-                .spawn(async move {
-                    let image = export::load(&source)?;
-                    let texture =
-                        atlas::texture(atlas::screen_copy(&image)).ok_or("The image is empty")?;
-                    Ok::<_, String>(Picture {
-                        image: Arc::new(image),
-                        texture,
-                    })
-                })
-                .await;
+        let load = cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let open = move |source| Picture::open(source, screen_px);
+            let loaded = decode_in_turn(&executor, source, None, open).await;
             this.update(cx, |p, cx| {
                 p.state = match loaded {
                     Ok(picture) => State::Ready(picture),
@@ -219,19 +282,10 @@ impl Photo {
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        });
         cx.on_release(|p: &mut Self, cx| {
-            let mut images = p.textures.drain();
-            if let State::Ready(picture) = &p.state {
-                images.push(picture.texture.clone());
-            }
-            cx.spawn(async move |cx| {
-                cx.background_executor().timer(RELEASE_DELAY).await;
-                cx.update(|cx| images.into_iter().for_each(|i| cx.drop_image(i, None)))
-                    .ok();
-            })
-            .detach();
+            let texture = p.picture().map(|picture| picture.texture.clone());
+            p.textures.release(texture, cx);
         })
         .detach();
         Photo {
@@ -255,6 +309,7 @@ impl Photo {
             focus,
             notice: None,
             saving: false,
+            _load: load,
         }
     }
 
@@ -275,8 +330,63 @@ impl Photo {
         }
     }
 
-    fn image_size(&self) -> Option<(u32, u32)> {
-        self.picture().map(|p| p.image.dimensions())
+    pub(super) fn image_size(&self) -> Option<(u32, u32)> {
+        self.picture().map(|p| p.size)
+    }
+
+    /// Brings back the original once a mark or the zoom needs it. `scale` is
+    /// the window's.
+    fn want_original(&mut self, scale: f32, cx: &mut Context<Self>) {
+        let marking = self.has_marks() || matches!(self.drag, Some(Drag::Draw(_)));
+        let zoom = self.current_view().map_or(0., |v| v.zoom * scale);
+        let State::Ready(picture) = &mut self.state else {
+            return;
+        };
+        let needed = marking || picture.coarse_at(zoom);
+        if !needed || !matches!(picture.original, Original::Dropped) {
+            return;
+        }
+        let (path, version) = (self.path.clone(), picture.version);
+        let load = cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let loaded = decode_in_turn(&executor, path, Some(version), |source| {
+                let image = export::decode(&source)?.into_rgba8();
+                let texture = atlas::texture(atlas::screen_copy(&image));
+                Ok((Arc::new(image), texture))
+            })
+            .await;
+            this.update(cx, |p, cx| {
+                p.original_loaded(loaded);
+                cx.notify();
+            })
+            .ok();
+        });
+        picture.original = Original::Loading { _load: load };
+    }
+
+    fn original_loaded(
+        &mut self,
+        loaded: Result<(Arc<RgbaImage>, Option<Arc<RenderImage>>), String>,
+    ) {
+        let State::Ready(picture) = &mut self.state else {
+            return;
+        };
+        match loaded {
+            Ok((image, texture)) => {
+                picture.original = Original::Ready(image);
+                if let Some(texture) = texture {
+                    let old = std::mem::replace(&mut picture.texture, texture);
+                    self.textures.retire(old);
+                }
+            }
+            Err(e) => {
+                picture.original = Original::Lost;
+                self.notice = Some(Notice {
+                    text: e.into(),
+                    error: true,
+                });
+            }
+        }
     }
 
     fn stage_size(&self) -> (f32, f32) {
@@ -461,6 +571,7 @@ mod tests {
                     PathBuf::new(),
                     crate::ui::theme::daylight(),
                     cx.focus_handle(),
+                    0,
                     cx,
                 )
             });
@@ -531,6 +642,82 @@ mod tests {
             p.finish_drag();
             assert_eq!(p.typing.as_ref().map(|t| t.index), Some(0));
         });
+    }
+
+    /// A 3000 px wide photo in a small window, after its first mark.
+    fn marked(edit: impl FnOnce(&Path) + 'static, check: impl FnOnce(&Path, &Photo) + 'static) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.png");
+        RgbaImage::from_pixel(3000, 40, image::Rgba([9, 8, 7, 255]))
+            .save(&path)
+            .unwrap();
+        gpui::Application::headless().run(move |cx| {
+            let theme = crate::ui::theme::daylight();
+            let focus = cx.focus_handle();
+            let photo = cx.new(|cx| Photo::new(path.clone(), theme, focus, 0, cx));
+            cx.spawn(async move |cx| {
+                let wait = async |cx: &mut gpui::AsyncApp, done: fn(&Photo) -> bool| {
+                    while !photo.read_with(cx, |p, _| done(p)).unwrap() {
+                        let tick = std::time::Duration::from_millis(5);
+                        cx.background_executor().timer(tick).await;
+                    }
+                };
+                wait(cx, |p| !p.loading()).await;
+                photo
+                    .update(cx, |p, cx| {
+                        let picture = p.picture().unwrap();
+                        assert_eq!(picture.size, (3000, 40));
+                        assert_eq!(picture.texture.size(0).width.0, 1024);
+                        assert!(!picture.coarse_at(0.3) && picture.coarse_at(0.5));
+                        p.want_original(1., cx);
+                        let dropped = &p.picture().unwrap().original;
+                        assert!(matches!(dropped, Original::Dropped));
+                        edit(&path);
+                        p.history.marks.push(Mark {
+                            shape: Shape::Redact(Pt::new(0., 0.), Pt::new(10., 10.)),
+                            color: COLORS[0].1,
+                            width: 1.,
+                        });
+                        p.want_original(1., cx);
+                        p.save(cx);
+                    })
+                    .unwrap();
+                wait(cx, |p| {
+                    let original = &p.picture().unwrap().original;
+                    !p.saving && !matches!(original, Original::Loading { .. })
+                })
+                .await;
+                photo.read_with(cx, |p, _| check(&path, p)).unwrap();
+                cx.update(|cx| cx.quit()).unwrap();
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn a_mark_brings_back_the_original_to_draw_and_save() {
+        marked(
+            |_| {},
+            |path, p| {
+                let picture = p.picture().unwrap();
+                assert_eq!(picture.pixels().unwrap().dimensions(), (3000, 40));
+                assert_eq!(picture.texture.size(0).width.0, 3000);
+                let copy = image::open(path.with_file_name("wide annotated.png")).unwrap();
+                assert_eq!((copy.width(), copy.height()), (3000, 40));
+            },
+        );
+    }
+
+    #[test]
+    fn a_photo_replaced_on_disk_is_not_drawn_or_saved_over() {
+        marked(
+            |path| RgbaImage::new(3000, 41).save(path).unwrap(),
+            |path, p| {
+                assert!(matches!(p.picture().unwrap().original, Original::Lost));
+                assert!(p.notice.as_ref().is_some_and(|n| n.error));
+                assert!(!path.with_file_name("wide annotated.png").exists());
+            },
+        );
     }
 
     #[test]

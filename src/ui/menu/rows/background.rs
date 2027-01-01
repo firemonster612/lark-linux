@@ -4,7 +4,7 @@ impl Browser {
     pub(super) fn background_rows(&self) -> Vec<Row> {
         let writable = self.writable();
         let on = |id| self.shown(id);
-        let paste = match &self.ops.clip {
+        let paste = match self.ops.clip() {
             Some(clip) if clip.paths.len() > 1 => format!("Paste {} items", clip.paths.len()),
             _ => "Paste".into(),
         };
@@ -25,8 +25,9 @@ impl Browser {
             if let Some(label) = self.undo_label().filter(|_| on(controls::UNDO.choice.id)) {
                 edits.push(tile(
                     controls::UNDO.icon,
+                    "Undo",
                     label,
-                    controls::UNDO.keys,
+                    "Ctrl+Z",
                     true,
                     |b, _, cx| b.undo(cx),
                 ));
@@ -34,6 +35,7 @@ impl Browser {
             if writable && on("menu.paste") {
                 edits.push(tile(
                     g::PASTE,
+                    "Paste",
                     paste,
                     "Ctrl+V",
                     self.can_paste(),
@@ -44,6 +46,7 @@ impl Browser {
                 edits.push(tile(
                     g::NEW_FOLDER,
                     "New folder",
+                    "New folder",
                     "Ctrl+Shift+N",
                     true,
                     |b, _, cx| b.new_folder(cx),
@@ -52,6 +55,7 @@ impl Browser {
             if writable && on("menu.terminal") {
                 edits.push(tile(
                     g::TERMINAL,
+                    "Terminal",
                     "Open terminal here",
                     "",
                     true,
@@ -103,7 +107,7 @@ impl Browser {
             [item(
                 g::PROPERTIES,
                 "Properties",
-                "",
+                "Alt+Enter",
                 true,
                 |b, window, cx| b.show_properties(window, cx),
             )],

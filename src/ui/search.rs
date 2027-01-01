@@ -1,4 +1,4 @@
-//! Searching from a pane: the reader behind the one field's Find everywhere
+//! Searching from a pane: the reader behind the one field's search of Home
 //! and advanced searches, the bar above a searching pane, and saved
 //! searches in the sidebar. The Find Files dialog lives in `dialog`.
 //!
@@ -16,7 +16,7 @@ use gpui::{div, prelude::*, px, AnyElement, Context, ElementId, KeyDownEvent};
 
 use super::browser::Browser;
 use super::theme;
-use super::widgets::{line_icon, tip};
+use super::widgets::{controls::ring, line_icon, tip};
 use crate::browse::listing::Listing;
 use crate::browse::pane::Pick;
 use crate::browse::places;
@@ -37,23 +37,23 @@ impl Searches {
 impl Browser {
     /// Reads the pane's folder, or runs its search. Call it on the UI thread
     /// and run the returned closure on a worker.
-    pub(super) fn scoped_reader(&self) -> impl FnOnce() -> Result<Listing, String> + Send {
+    pub(super) fn scoped_reader(&mut self) -> impl FnOnce() -> Result<Listing, String> + Send {
         let local = self.listing_reader();
         let hidden = self.display.listing.show_hidden;
         let home = places::home();
-        let scan = match (&self.pane.search, &self.pane.home_search) {
+        let scan = match (self.pane.search.clone(), self.pane.home_search.clone()) {
             (Some(criteria), _) => {
-                let token: Weak<Criteria> = Arc::downgrade(criteria);
+                let token: Weak<Criteria> = Arc::downgrade(&criteria);
                 let token: Weak<dyn Any + Send + Sync> = token;
                 Some((
-                    Criteria::clone(criteria),
+                    Criteria::clone(&criteria),
                     criteria.root(&self.pane.dir, &home),
-                    (!criteria.tags.is_empty()).then(|| self.saved.settings.clone()),
+                    (!criteria.tags.is_empty()).then(|| self.saved.settings.saved_part()),
                     token,
                 ))
             }
             (None, Some(owner)) => {
-                let token: Weak<()> = Arc::downgrade(owner);
+                let token: Weak<()> = Arc::downgrade(&owner);
                 let token: Weak<dyn Any + Send + Sync> = token;
                 Some((Criteria::named(&self.pane.filter), home, None, token))
             }
@@ -151,7 +151,7 @@ impl Browser {
             );
         }
 
-        // The one field's Find everywhere: the text, searched in all of Home.
+        // The one field's search: the text, in all of Home.
         if self.pane.filter.is_empty() || self.pane.home_search.is_none() {
             return None;
         }
@@ -266,6 +266,6 @@ fn chip(
         .py(px(4.))
         .rounded(px(7.))
         .hover(|d| d.bg(t.hover))
-        .focus(|d| d.bg(t.ring))
+        .focus(|d| d.shadow(vec![ring(t)]))
         .child(label)
 }

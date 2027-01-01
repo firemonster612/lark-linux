@@ -107,7 +107,7 @@ impl Browser {
             keep_open,
             run: run(move |b, _, cx| b.set_view(v, cx)),
         });
-        Row::Group(Some((g::view(view), "View")), stops.into())
+        Row::Group(g::view(view), "View", stops.into())
     }
 
     pub(super) fn sort_choices(&self, keep_open: bool) -> Row {
@@ -121,7 +121,7 @@ impl Browser {
             keep_open,
             run: run(move |b, _, cx| b.set_sort(key, cx)),
         });
-        Row::Group(Some((g::SORT, "Sort by")), stops.into())
+        Row::Group(g::SORT, "Sort by", stops.into())
     }
 
     pub(super) fn list_column_rows(&self) -> Vec<Row> {

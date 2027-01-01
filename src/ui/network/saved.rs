@@ -5,13 +5,14 @@
 //! stands under a lock, so windows saving at once keep each other's changes.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
 use super::address::{Address, Protocol};
+use crate::browse::shared_file::{lock_at, replace_json};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Location {
@@ -72,7 +73,10 @@ pub fn load(file: &Path) -> Result<Vec<Location>, String> {
 /// queued. A file that doesn't parse is left alone and the changes stay
 /// queued.
 pub fn write_queued(file: &Path, queue: &Queue) -> Result<Option<(u64, Vec<Location>)>, String> {
-    let _lock = lock(file).map_err(|e| format!("Cannot lock {}: {e}", file.display()))?;
+    let mut lock = file.as_os_str().to_owned();
+    lock.push(".lock");
+    let _lock =
+        lock_at(Path::new(&lock)).map_err(|e| format!("Cannot lock {}: {e}", file.display()))?;
     let changes = queue.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let Some(&(last, _)) = changes.last() else {
         return Ok(None);
@@ -96,22 +100,6 @@ pub fn write_queued(file: &Path, queue: &Queue) -> Result<Option<(u64, Vec<Locat
     Ok(Some((last, list)))
 }
 
-/// Holds `network.json.lock` beside the file until dropped. The lock belongs
-/// to the open file, so it also keeps out other windows in this process.
-fn lock(file: &Path) -> io::Result<fs::File> {
-    fs::create_dir_all(file.parent().unwrap_or(Path::new(".")))?;
-    let mut path = file.as_os_str().to_owned();
-    path.push(".lock");
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)?;
-    lock.lock()?;
-    Ok(lock)
-}
-
-/// Replaces the file in one rename, so a crash leaves the old or new list.
 fn save(file: &Path, locations: &[Location]) -> Result<(), String> {
     let disk = Disk {
         locations: locations
@@ -122,22 +110,7 @@ fn save(file: &Path, locations: &[Location]) -> Result<(), String> {
             })
             .collect(),
     };
-    let mut tmp = file.as_os_str().to_owned();
-    tmp.push(format!(".tmp-{}", std::process::id()));
-    let tmp = PathBuf::from(tmp);
-    let write = || -> io::Result<()> {
-        let dir = file.parent().unwrap_or(Path::new("."));
-        fs::create_dir_all(dir)?;
-        let mut out = fs::File::create(&tmp)?;
-        out.write_all(&serde_json::to_vec_pretty(&disk)?)?;
-        out.sync_all()?;
-        fs::rename(&tmp, file)?;
-        fs::File::open(dir)?.sync_all()
-    };
-    write().map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("Cannot save {}: {e}", file.display())
-    })
+    replace_json(file, &disk).map_err(|e| format!("Cannot save {}: {e}", file.display()))
 }
 
 #[cfg(test)]

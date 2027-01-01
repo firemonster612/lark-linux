@@ -57,10 +57,8 @@ pub(super) fn transfer(
         let failed = sources
             .iter()
             .map(|source| Failure {
-                source: source.clone(),
-                error: "The new folder changed before the move.".into(),
-                copy: None,
                 changed: true,
+                ..Failure::new(source, "The new folder changed before the move.".into())
             })
             .collect();
         return (

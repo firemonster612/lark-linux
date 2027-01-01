@@ -2,12 +2,14 @@
 //! what blocks a name, and running the renames in an order that never
 //! replaces a file.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use lark::ops;
+
+use crate::ui::editing::{name_problem, stem_len};
 
 /// How new names are made.
 pub(super) enum Rule<'a> {
@@ -78,7 +80,8 @@ pub(super) fn new_name(rule: &Rule, item: &Item) -> String {
                 }
                 None => format!("{template} {n}"),
             };
-            format!("{}{}", base.trim(), extension(&name, item.is_dir))
+            let extension = &name[stem_len(&name, item.is_dir)..];
+            format!("{}{extension}", base.trim())
         }
     }
 }
@@ -169,42 +172,43 @@ pub(super) struct Failed {
 /// to a free hidden name first, and go back to their old name if their
 /// final rename fails. An item that vanished or was replaced since the
 /// dialog read it fails instead, and whatever is there stays untouched.
+/// Of the items that can go, the earliest in `moves` goes first.
 pub(super) fn apply(moves: Vec<Move>) -> Outcome {
-    struct Pending {
-        origin: PathBuf,
-        at: PathBuf,
-        identity: Option<Identity>,
-        name: String,
-    }
-    /// Fails unless `p.at` still holds the item the dialog read.
-    fn unchanged(p: &Pending) -> Result<(), String> {
-        let name = p.origin.file_name().unwrap_or_default().to_string_lossy();
-        match identify(&p.at) {
-            None => Err(format!("{name} no longer exists")),
-            Some(now) if Some(now) != p.identity => Err(format!("{name} was replaced")),
-            Some(_) => Ok(()),
+    let held: HashSet<PathBuf> = moves.iter().map(|m| m.path.clone()).collect();
+    let mut ready = BTreeSet::new();
+    let mut waiting: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+    let mut pending = BTreeMap::new();
+    for (i, m) in moves.into_iter().enumerate() {
+        let target = m.path.with_file_name(&m.name);
+        if target != m.path && held.contains(&target) {
+            waiting.entry(target).or_default().push(i);
+        } else {
+            ready.insert(i);
         }
+        pending.insert(
+            i,
+            Pending {
+                at: m.path.clone(),
+                origin: m.path,
+                identity: m.identity,
+                name: m.name,
+            },
+        );
     }
-    let mut pending: Vec<Pending> = moves
-        .into_iter()
-        .map(|m| Pending {
-            origin: m.path.clone(),
-            at: m.path,
-            identity: m.identity,
-            name: m.name,
-        })
-        .collect();
     let mut out = Outcome::default();
     let mut aside = 0;
-    while !pending.is_empty() {
-        let blocked = |p: &Pending, all: &[Pending]| {
-            let target = p.at.with_file_name(&p.name);
-            all.iter().any(|o| o.at == target && o.at != p.at)
-        };
-        let ready = (0..pending.len()).find(|&i| !blocked(&pending[i], &pending));
-        let Some(i) = ready else {
+    loop {
+        let left = if let Some(i) = ready.pop_first() {
+            // One that failed to step aside is gone, though others woke it.
+            let Some(p) = pending.remove(&i) else {
+                continue;
+            };
+            let left = p.at.clone();
+            finish(p, &mut out);
+            left
+        } else if let Some(mut entry) = pending.first_entry() {
             // Every remaining item waits on another one: break the cycle.
-            let p = &mut pending[0];
+            let p = entry.get_mut();
             let free = loop {
                 aside += 1;
                 let name = format!(".lark-rename-{}-{aside}", std::process::id());
@@ -212,60 +216,68 @@ pub(super) fn apply(moves: Vec<Move>) -> Outcome {
                     break name;
                 }
             };
-            match unchanged(p).and_then(|()| ops::rename(&p.at, &free)) {
-                Ok(to) => p.at = to,
+            match p.unchanged().and_then(|()| ops::rename(&p.at, &free)) {
+                Ok(to) => std::mem::replace(&mut p.at, to),
                 Err(error) => {
-                    let p = pending.remove(0);
+                    let p = entry.remove();
+                    let left = p.at.clone();
                     out.failed.push(Failed {
                         origin: p.origin,
                         at: p.at,
                         error,
                     });
+                    left
                 }
             }
-            continue;
+        } else {
+            return out;
         };
-        let p = pending.remove(i);
-        match unchanged(&p).and_then(|()| ops::rename(&p.at, &p.name)) {
-            Ok(to) => out.done.push((p.origin, to)),
-            Err(error) => {
-                let mut at = p.at.clone();
-                if at != p.origin && unchanged(&p).is_ok() {
-                    let old = p.origin.file_name().unwrap_or_default().to_string_lossy();
-                    at = ops::rename(&at, &old).unwrap_or(at);
-                }
-                out.failed.push(Failed {
-                    origin: p.origin,
-                    at,
-                    error,
-                });
-            }
+        ready.extend(waiting.remove(&left).into_iter().flatten());
+    }
+}
+
+/// An item `apply` has yet to rename.
+struct Pending {
+    origin: PathBuf,
+    at: PathBuf,
+    identity: Option<Identity>,
+    name: String,
+}
+
+impl Pending {
+    /// Fails unless `at` still holds the item the dialog read.
+    fn unchanged(&self) -> Result<(), String> {
+        let name = self.origin.file_name().unwrap_or_default();
+        let name = name.to_string_lossy();
+        match identify(&self.at) {
+            None => Err(format!("{name} no longer exists")),
+            Some(now) if Some(now) != self.identity => Err(format!("{name} was replaced")),
+            Some(_) => Ok(()),
         }
     }
-    out
 }
 
-/// The extension a numbered name keeps: from the last dot for files, none
-/// for folders and dotfiles. Matches the part F2 leaves unselected.
-fn extension(name: &str, is_dir: bool) -> &str {
-    match name.rfind('.') {
-        Some(dot) if dot > 0 && !is_dir => &name[dot..],
-        _ => "",
+/// Gives `p` its final name. One that stepped aside goes back if that fails.
+fn finish(p: Pending, out: &mut Outcome) {
+    match p.unchanged().and_then(|()| ops::rename(&p.at, &p.name)) {
+        Ok(to) => out.done.push((p.origin, to)),
+        Err(error) => {
+            let mut at = p.at.clone();
+            if at != p.origin && p.unchanged().is_ok() {
+                let old = p.origin.file_name().unwrap_or_default().to_string_lossy();
+                at = ops::rename(&at, &old).unwrap_or(at);
+            }
+            out.failed.push(Failed {
+                origin: p.origin,
+                at,
+                error,
+            });
+        }
     }
 }
 
-/// Why Linux would refuse `name`, in the words the rename field uses.
-fn name_problem(name: &str) -> Option<String> {
-    if name.is_empty() {
-        Some("A name can't be empty".into())
-    } else if name == "." || name == ".." {
-        Some(format!("\"{name}\" is reserved"))
-    } else if name.contains(['/', '\0']) {
-        Some("Names can't contain \"/\"".into())
-    } else {
-        None
-    }
-}
+#[cfg(test)]
+mod properties;
 
 #[cfg(test)]
 mod tests {
@@ -446,6 +458,48 @@ mod tests {
         let chain = apply(moves(&[(&s.0.join("a"), "e"), (&s.0.join("d"), "a")]));
         assert!(chain.failed.is_empty());
         assert_eq!(s.files(), pairs(&[("a", "c"), ("b", "a"), ("e", "b")]));
+    }
+
+    #[test]
+    fn apply_finishes_long_shifts_and_long_cycles() {
+        const N: usize = 3_000;
+        let s = Scratch::new("long");
+        let name = |i: usize| format!("{i:04}");
+        let paths: Vec<_> = (0..N).map(|i| s.file(&name(i))).collect();
+        let to = |by: usize| -> Vec<Move> {
+            (0..N)
+                .map(|i| Move {
+                    path: paths[i].clone(),
+                    identity: identify(&paths[i]),
+                    name: name((i + by) % (N + 1)),
+                })
+                .collect()
+        };
+        // Every item but the last waits for the next one.
+        let out = apply(to(1));
+        assert!(out.failed.is_empty(), "{:?}", out.failed);
+        assert_eq!(out.done.len(), N);
+        assert_eq!(out.done[0].0, paths[N - 1]);
+        assert!(s
+            .files()
+            .iter()
+            .enumerate()
+            .all(|(i, (at, was))| { (at, was) == (&name(i + 1), &name(i)) }));
+
+        // A ring: each takes the next one's name and the last the first's.
+        let ring: Vec<_> = (1..=N)
+            .map(|i| Move {
+                path: s.0.join(name(i)),
+                identity: identify(&s.0.join(name(i))),
+                name: name(i % N + 1),
+            })
+            .collect();
+        let out = apply(ring);
+        assert!(out.failed.is_empty(), "{:?}", out.failed);
+        let files = s.files();
+        assert_eq!(files.len(), N);
+        assert_eq!(files[0], (name(1), name(N - 1)));
+        assert_eq!(files[1], (name(2), name(0)));
     }
 
     #[test]

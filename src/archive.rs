@@ -13,7 +13,7 @@ mod tests;
 mod zipfile;
 
 use std::cell::Cell;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read};
@@ -26,7 +26,7 @@ use std::time::SystemTime;
 
 use flate2::read::MultiGzDecoder;
 
-use crate::ops::{Change, Placed};
+use crate::ops::{create_unique, Change, Placed};
 
 pub use compress::{compress, suggest_name};
 
@@ -159,12 +159,13 @@ pub fn stem(name: &str) -> &str {
     extraction(name).map_or(name, |(_, base)| base)
 }
 
-/// Detect optional archive helpers before starting the event loop.
+/// Blocking. Finds the optional archive helpers.
 pub fn detect_helpers() {
     external::detect();
 }
 
-/// Whether extraction is available for this name, using the startup helper scan.
+/// Whether extraction is available for this name. Until the startup scan for
+/// helpers is done, assumes they are there; `extract` waits for it.
 pub fn extractable(path: &Path) -> bool {
     match path
         .file_name()
@@ -275,11 +276,7 @@ pub fn children(items: &[Item], folder: &str) -> Vec<Item> {
             None => out.push(item.clone()),
         }
     }
-    out.sort_by(|a, b| {
-        (a.kind != Kind::Folder)
-            .cmp(&(b.kind != Kind::Folder))
-            .then_with(|| a.name().to_lowercase().cmp(&b.name().to_lowercase()))
-    });
+    out.sort_by_cached_key(|item| (item.kind != Kind::Folder, item.name().to_lowercase()));
     out
 }
 
@@ -478,13 +475,14 @@ fn tar_reader<'a>(format: Format, input: impl Read + 'a) -> Result<Box<dyn Read 
     }
 }
 
-/// Every entry of `archive`, in archive order.
-pub fn list(archive: &Path) -> Result<Vec<Item>, Error> {
+/// Every entry of `archive`, in archive order. Cancelling `progress` stops the read.
+pub fn list(archive: &Path, progress: &Progress) -> Result<Vec<Item>, Error> {
     let format = Format::of(archive).ok_or_else(unsupported)?;
     let file = BufReader::new(open(archive)?);
     match format {
-        Format::Zip => zipfile::list(file),
-        _ => tarball::list(tar_reader(format, file)?),
+        Format::Zip => zipfile::list(file, progress),
+        Format::Tar => tarball::list_plain(file, progress),
+        _ => tarball::list(tar_reader(format, file)?, progress),
     }
 }
 
@@ -536,28 +534,11 @@ pub fn extract(archive: &Path, progress: &Progress) -> Result<Placed, Error> {
     }
     let placed = Placed::new(root.clone(), root.clone());
     progress.advance(0).map_err(Error::reading)?;
-    for n in 0..10_000 {
-        let mut candidate = OsString::from(base);
-        if n > 0 {
-            candidate.push(format!(" ({n})"));
-        }
-        let to = parent.join(candidate);
-        match staging.publish(&to) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            done => {
-                return done
-                    .map(|()| {
-                        let mut placed = placed.moved_to(to.clone());
-                        placed.from = to;
-                        placed
-                    })
-                    .map_err(Error::io("Couldn't place the extracted items"))
-            }
-        }
-    }
-    Err(Error::Refused(
-        "Couldn't find a free name for the extracted items.".into(),
-    ))
+    let (to, ()) = create_unique(parent, base, true, |to| staging.publish(to))
+        .map_err(Error::io("Couldn't place the extracted items"))?;
+    let mut placed = placed.moved_to(to.clone());
+    placed.from = to;
+    Ok(placed)
 }
 
 /// Checks the published item on the worker before offering Undo.
@@ -569,29 +550,48 @@ pub fn extraction_undo(placed: Placed) -> Option<Change> {
 struct Limited<'a, R> {
     inner: R,
     bytes: &'a Cell<u64>,
-    progress: Option<&'a Progress>,
+    progress: &'a Progress,
     limit: u64,
 }
 
 impl<R: Read> Read for Limited<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some(progress) = self.progress {
-            progress.advance(0)?;
-        }
+        self.progress.advance(0)?;
         let remaining = self.limit - self.bytes.get();
         let capped = buf
             .len()
             .min(usize::try_from(remaining + 1).unwrap_or(usize::MAX));
         let n = self.inner.read(&mut buf[..capped])?;
         if n as u64 > remaining {
-            return Err(io::Error::new(
-                io::ErrorKind::FileTooLarge,
-                "the archive exceeds the extraction size limit",
-            ));
+            return Err(over_limit());
         }
         self.bytes.set(self.bytes.get() + n as u64);
         Ok(n)
     }
+}
+
+impl Limited<'_, BufReader<File>> {
+    /// Passes over `n` bytes, reading only the last, which shows that the file
+    /// holds them all.
+    fn skip(&mut self, n: u64) -> io::Result<()> {
+        self.progress.advance(0)?;
+        if n > self.limit - self.bytes.get() {
+            return Err(over_limit());
+        }
+        if n > 0 {
+            self.inner.seek_relative(n as i64 - 1)?;
+            self.inner.read_exact(&mut [0])?;
+        }
+        self.bytes.set(self.bytes.get() + n);
+        Ok(())
+    }
+}
+
+fn over_limit() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::FileTooLarge,
+        "the archive exceeds the extraction size limit",
+    )
 }
 
 /// A private, hidden folder beside a job's destination. The job builds its
@@ -726,7 +726,7 @@ impl Output<'_> {
         let mut bounded = Limited {
             inner: data,
             bytes: &self.bytes,
-            progress: Some(self.progress),
+            progress: self.progress,
             limit: MAX_BYTES,
         };
         let written = io::copy(&mut bounded, &mut writer).map_err(failed())?;

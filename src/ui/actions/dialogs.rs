@@ -1,21 +1,30 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, relative, AnyElement, Context, KeyDownEvent, PathPromptOptions, Window,
+    div, prelude::*, px, uniform_list, AnyElement, Context, Div, PathPromptOptions, Window,
 };
 use lark::ops::{self, Change, DeleteSnapshot, FolderSize, Placed, UsageRow};
 
 use crate::ui::watch::DirWatch;
 use crate::ui::widgets::body_text;
 use crate::ui::widgets::controls as ui;
-use crate::ui::widgets::dialog::{self, Modal};
+use crate::ui::widgets::dialog::{self, Dialog, Modal, Sheet};
 
-use super::{folder_name, selection_roots, touched, what, Browser};
+use super::{selection_roots, touched, what, Browser};
 use crate::browse::format;
+
+const USAGE_ROW_H: f32 = 30.;
+/// The window's height less the room for Disk usage's rows: the dialog's
+/// margins, title, column names and buttons.
+const USAGE_CHROME: f32 = 220.;
+/// Disk usage's columns beside the name.
+const USAGE_BAR_W: f32 = 128.;
+const USAGE_SIZE_W: f32 = 80.;
 
 pub(in crate::ui) struct FileDialog {
     pub modal: Modal,
@@ -36,7 +45,38 @@ impl FileDialog {
     }
 }
 
+impl Dialog for FileDialog {
+    const NAME: &'static str = "FileDialog";
+    const WIDTH: f32 = dialog::SMALL;
+
+    fn modal(b: &mut Browser) -> Option<&mut Modal> {
+        b.ops.dialog.as_mut().map(|d| &mut d.modal)
+    }
+
+    /// Deleting for good needs its own button pressed.
+    fn submit(b: &mut Browser, _: &mut Window, cx: &mut Context<Browser>) {
+        match b.ops.dialog.as_ref().map(|d| &d.stage) {
+            Some(Stage::Launch { .. }) => b.launch_confirmed(cx),
+            Some(Stage::Usage { .. }) => b.close_file_dialog(cx),
+            Some(Stage::Delete { .. }) | None => {}
+        }
+    }
+
+    fn close(b: &mut Browser, _: &mut Window, cx: &mut Context<Browser>) {
+        b.close_file_dialog(cx);
+    }
+}
+
+/// Starts the application a launch dialog asked about.
+type Launch = Box<dyn FnOnce(&mut Browser, &mut Context<Browser>)>;
+
 enum Stage {
+    /// An application that starts once for each of `count` files.
+    Launch {
+        name: String,
+        count: usize,
+        launch: Option<Launch>,
+    },
     Delete {
         empty_trash: bool,
         count: usize,
@@ -47,6 +87,7 @@ enum Stage {
         name: String,
         cancel: Arc<AtomicBool>,
         rows: Option<Result<Vec<UsageRow>, String>>,
+        skipped: u64,
     },
 }
 
@@ -93,7 +134,11 @@ impl Browser {
     fn open_file_dialog(&mut self, stage: Stage, window: &mut Window, cx: &mut Context<Self>) {
         let fallback = self.files_focus.clone();
         let previous = self.ops.dialog.as_mut().map(|d| &mut d.modal);
-        let modal = Modal::open(previous, &fallback, window, cx);
+        let mut modal = Modal::open(previous, &fallback, window, cx);
+        if matches!(stage, Stage::Delete { .. }) {
+            // Cancel, so a stray Enter keeps the files.
+            modal.focus_first();
+        }
         self.ops.dialog = Some(FileDialog { modal, stage });
         cx.notify();
     }
@@ -158,7 +203,7 @@ impl Browser {
                 } = &mut dialog.stage
                 {
                     *count = paths.len();
-                    *names = paths.iter().take(4).map(|p| folder_name(p)).collect();
+                    *names = paths.iter().take(4).map(|p| format::file_name(p)).collect();
                     *selection = Some((paths, expected));
                 }
                 cx.notify();
@@ -206,6 +251,36 @@ impl Browser {
         );
     }
 
+    pub(in crate::ui) fn confirm_launch(
+        &mut self,
+        name: String,
+        count: usize,
+        launch: Launch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stage = Stage::Launch {
+            name,
+            count,
+            launch: Some(launch),
+        };
+        self.open_file_dialog(stage, window, cx);
+    }
+
+    fn launch_confirmed(&mut self, cx: &mut Context<Self>) {
+        let Some(FileDialog {
+            stage: Stage::Launch { launch, .. },
+            ..
+        }) = &mut self.ops.dialog
+        else {
+            return;
+        };
+        if let Some(launch) = launch.take() {
+            self.close_file_dialog(cx);
+            launch(self, cx);
+        }
+    }
+
     pub(in crate::ui) fn selected_folder(&self) -> Option<&Path> {
         if self.pane.selected.is_empty() && self.writable() {
             Some(&self.pane.dir)
@@ -223,9 +298,10 @@ impl Browser {
         let cancel = Arc::new(AtomicBool::new(false));
         self.open_file_dialog(
             Stage::Usage {
-                name: folder_name(&folder),
+                name: format::file_name(&folder),
                 cancel: cancel.clone(),
                 rows: None,
+                skipped: 0,
             },
             window,
             cx,
@@ -240,6 +316,7 @@ impl Browser {
                         Stage::Usage {
                             cancel: active,
                             rows,
+                            skipped,
                             ..
                         },
                     ..
@@ -251,6 +328,7 @@ impl Browser {
                     return;
                 }
                 *rows = Some(result.map(|report| {
+                    *skipped = report.total.skipped;
                     this.ops
                         .sizes
                         .measured
@@ -275,137 +353,162 @@ impl Browser {
         };
         let current = self.ops.dialog.as_ref()?;
         let t = &self.theme;
-        let close = |label| {
-            ui::button("file-dialog-close", label, false, true, t)
+        let close = |label, primary| {
+            ui::button("file-dialog-close", label, primary, true, t)
                 .on_click(cx.listener(|this, _, _, cx| this.close_file_dialog(cx)))
         };
-        let mut body = div().id("file-dialog-body").flex().flex_col().gap(px(8.));
-        let (title, buttons, width) = match &current.stage {
+        let sheet = match &current.stage {
+            Stage::Launch { name, count, .. } => {
+                let open = ui::button("launch-confirm", "Open", true, true, t)
+                    .on_click(cx.listener(|this, _, _, cx| this.launch_confirmed(cx)));
+                Sheet::new(dialog::title(
+                    format!("Open {} in {name}?", format::items(*count)),
+                    t,
+                ))
+                .row(body_text(
+                    "launch",
+                    format!("{name} starts once for each item."),
+                    t,
+                ))
+                .buttons([close("Cancel", false), open])
+            }
             Stage::Delete {
                 empty_trash,
                 count,
                 names,
                 selection,
             } => {
-                let title = if *empty_trash {
-                    "Empty Trash".into()
-                } else if selection.is_none() {
-                    "Delete permanently".into()
-                } else {
-                    format!("Delete {} permanently?", format::items(*count))
+                let title = match selection {
+                    Some(_) if *empty_trash && *count > 0 => {
+                        format!("Delete {} in Trash permanently?", format::items(*count))
+                    }
+                    _ if *empty_trash => "Empty Trash?".into(),
+                    None => "Delete permanently?".into(),
+                    Some(_) => format!("Delete {} permanently?", format::items(*count)),
                 };
-                if selection.is_none() {
-                    body = body.child(body_text("reading", "Reading items…", t));
+                let sheet = Sheet::new(dialog::title(title, t));
+                let (sheet, blocked) = if selection.is_none() {
+                    (sheet.row(ui::note("Reading items…", t)), "Reading items…")
                 } else if *count == 0 {
-                    body = body.child(body_text("empty", "Trash is empty.", t));
+                    (sheet.row(ui::note("Trash is empty.", t)), "Trash is empty")
                 } else {
-                    if *empty_trash {
-                        body = body.child(body_text(
-                            "confirm",
-                            format!("Permanently delete {}?", format::items(*count)),
-                            t,
-                        ));
-                    }
-                    body = body.children(names.iter().enumerate().map(|(i, name)| {
-                        div()
-                            .truncate()
-                            .child(body_text(("name", i), name.clone(), t))
-                    }));
-                    if *count > names.len() {
-                        body = body.child(body_text(
-                            "rest",
-                            format!("And {} more", *count - names.len()),
-                            t,
-                        ));
-                    }
-                    body = body.child(ui::note("This cannot be undone.", t));
-                }
-                let confirm = ui::button(
-                    "delete-confirm",
-                    "Delete permanently",
-                    true,
-                    selection.is_some() && *count > 0,
-                    t,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.delete_confirmed(cx)));
-                (title, vec![close("Cancel"), confirm], 430.)
+                    let rest = (*count > names.len())
+                        .then(|| format!("and {} more", *count - names.len()));
+                    let list = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .children(
+                            names
+                                .iter()
+                                .enumerate()
+                                .map(|(i, name)| body_text(("name", i), name.clone(), t)),
+                        )
+                        .children(rest.map(|rest| div().text_color(t.fg2).child(rest)));
+                    (
+                        sheet.row(list).row(ui::note("This can't be undone.", t)),
+                        "",
+                    )
+                };
+                let enabled = blocked.is_empty();
+                let label = if *empty_trash {
+                    "Empty Trash"
+                } else {
+                    "Delete permanently"
+                };
+                let confirm = ui::danger_button("delete-confirm", label, enabled, t)
+                    .why(blocked, t)
+                    .when(enabled, |d| {
+                        d.on_click(cx.listener(|this, _, _, cx| this.delete_confirmed(cx)))
+                    });
+                let cancel = close("Cancel", false).track_focus(&current.modal.first());
+                sheet.buttons([cancel, confirm])
             }
-            Stage::Usage { name, rows, .. } => {
-                body = match rows {
-                    None => body.child(body_text("calculating", "Calculating…", t)),
-                    Some(Err(error)) => body.child(ui::note(error.clone(), t)),
+            Stage::Usage {
+                name,
+                rows,
+                skipped,
+                ..
+            } => {
+                let mut sheet = Sheet::new(dialog::title(format!("Disk usage of {name}"), t));
+                sheet = match rows {
+                    None => sheet.row(ui::note("Calculating…", t)),
+                    Some(Err(error)) => sheet.row(ui::failure(error.clone(), t)),
                     Some(Ok(rows)) if rows.is_empty() => {
-                        body.child(body_text("empty", "This folder is empty.", t))
+                        sheet.row(ui::note("This folder is empty.", t))
                     }
                     Some(Ok(rows)) => {
-                        let max = rows.first().map_or(1, |row| row.size.bytes.max(1));
-                        body.child(
-                            div()
-                                .flex()
-                                .gap(px(12.))
-                                .text_color(t.fg2)
-                                .child(div().flex_1().child("Name"))
-                                .child(div().w(px(100.)).text_right().child("Size")),
+                        let room = f32::from(window.viewport_size().height) - USAGE_CHROME;
+                        let height = (rows.len() as f32 * USAGE_ROW_H).min(room.max(96.));
+                        let list = uniform_list(
+                            "usage-rows",
+                            rows.len(),
+                            cx.processor(|this, range: Range<usize>, _, _| this.usage_rows(range)),
                         )
-                        .children(rows.iter().enumerate().map(|(i, row)| {
-                            let fraction = row.size.bytes as f32 / max as f32;
+                        .size_full();
+                        sheet.row(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(px(12.))
-                                .child(div().flex_1().min_w_0().truncate().child(body_text(
-                                    ("usage-name", i),
-                                    folder_name(&row.path),
-                                    t,
-                                )))
-                                .child(
-                                    div().w(px(125.)).h(px(6.)).rounded_full().bg(t.line).child(
-                                        div()
-                                            .w(relative(fraction))
-                                            .h_full()
-                                            .rounded_full()
-                                            .bg(t.accent),
-                                    ),
-                                )
-                                .child(div().w(px(100.)).text_right().child(body_text(
-                                    ("usage-size", i),
-                                    format::size(row.size.bytes),
-                                    t,
-                                )))
-                        }))
+                                .flex_none()
+                                .h(px(height))
+                                .child(crate::ui::scroll::list(list, None, t.fg)),
+                        )
                     }
                 };
-                (
-                    format!("Disk usage · {name}"),
-                    vec![close(if rows.is_none() { "Cancel" } else { "Done" })],
-                    550.,
-                )
+                if let Some(text) = unread(*skipped) {
+                    sheet = sheet.status(text, false, t);
+                }
+                sheet.buttons([match rows {
+                    None => close("Cancel", false),
+                    Some(_) => close("Done", true),
+                }])
             }
         };
-        let sheet = div()
-            .id("file-dialog")
-            .key_context("FileDialog")
-            .track_focus(&current.modal.focus)
-            .flex()
-            .flex_col()
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.close_file_dialog(cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .child(dialog::title(title, t))
-            .child(dialog::body(body, None, t))
-            .child(dialog::actions(None, buttons));
-        Some(dialog::frame(
-            &current.modal,
-            p,
-            width,
-            sheet,
-            cx.listener(|this, _, _, cx| this.close_file_dialog(cx)),
-            window,
-            t,
-        ))
+        Some(sheet.show::<FileDialog>(&current.modal, p, window, cx, t))
+    }
+
+    fn usage_rows(&self, range: Range<usize>) -> Vec<Div> {
+        let t = &self.theme;
+        let Some(FileDialog {
+            stage:
+                Stage::Usage {
+                    rows: Some(Ok(rows)),
+                    ..
+                },
+            ..
+        }) = &self.ops.dialog
+        else {
+            return Vec::new();
+        };
+        let max = rows.first().map_or(1, |row| row.size.bytes.max(1));
+        let shown = rows.iter().enumerate().take(range.end).skip(range.start);
+        shown
+            .map(|(i, row)| {
+                let fraction = row.size.bytes as f32 / max as f32;
+                div()
+                    .flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(12.))
+                    .h(px(USAGE_ROW_H))
+                    .child(div().flex_1().min_w_0().truncate().child(body_text(
+                        ("usage-name", i),
+                        format::file_name(&row.path),
+                        t,
+                    )))
+                    .child(ui::meter(fraction, t).flex_none().w(px(USAGE_BAR_W)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(USAGE_SIZE_W))
+                            .text_right()
+                            .child(body_text(
+                                ("usage-size", i),
+                                format::size(row.size.bytes),
+                                t,
+                            )),
+                    )
+            })
+            .collect()
     }
 
     pub(in crate::ui) fn size_pending(&self, path: &Path) -> bool {
@@ -440,12 +543,15 @@ impl Browser {
                 pending.remove(&path);
                 match result {
                     Ok((size, dirs)) => {
-                        let text = format!(
+                        let mut text = format!(
                             "{} · {}, {} files",
-                            folder_name(&path),
+                            format::file_name(&path),
                             format::size(size.bytes),
                             size.files
                         );
+                        if let Some(unread) = unread(size.skipped) {
+                            text = format!("{text}. {unread}");
+                        }
                         this.ops.sizes.measured.insert(path, (size, dirs));
                         this.watch_sizes(cx);
                         this.show_notice(text, false, cx);
@@ -610,4 +716,9 @@ impl Browser {
             cx,
         );
     }
+}
+
+/// "Couldn't read 3 items", or `None` when a measured folder read whole.
+pub(in crate::ui) fn unread(skipped: u64) -> Option<String> {
+    (skipped > 0).then(|| format!("Couldn't read {}", format::items(skipped as usize)))
 }

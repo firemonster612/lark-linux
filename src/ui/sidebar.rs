@@ -14,11 +14,11 @@
 use std::path::PathBuf;
 
 use gpui::{
-    canvas, div, point, prelude::*, px, rgb, transparent_black, AnyElement, App, Context, Div,
-    ElementId, ExternalPaths, FontWeight, KeyDownEvent, MouseButton, PathBuilder, Pixels,
-    SharedString, Stateful, Window,
+    div, prelude::*, px, rgb, svg, transparent_black, AnyElement, App, Context, Div, ElementId,
+    ExternalPaths, FontWeight, KeyDownEvent, MouseButton, SharedString, Stateful, Window,
 };
 
+use crate::assets;
 use crate::browse::format;
 use crate::browse::pane::Pick;
 use crate::browse::places;
@@ -30,8 +30,8 @@ use super::browser::{trash_files, Browser};
 use super::drag::{dragging_files, DraggedFiles};
 use super::motion::Presence;
 use super::theme::{self, Theme};
-use super::widgets::controls::STRONG;
 use super::widgets::nav_row::{glyph_in, glyph_ink, nav_glyph, nav_label, nav_row, NAV_ROW_H};
+use super::widgets::text_button::text_button;
 use super::widgets::{line_icon, tip};
 
 mod resize;
@@ -41,6 +41,10 @@ pub(super) const PAD_R: f32 = 4.;
 const DRIVE_H: f32 = 44.;
 /// The space between groups, which stand in for headings.
 const GROUP_GAP: f32 = 16.;
+/// A row that adds a place: smaller than the places, so it recedes.
+const QUIET_ROW_H: f32 = 28.;
+/// A tag's target.
+const TAG_TARGET: f32 = 28.;
 
 impl Browser {
     pub(super) fn render_sidebar(
@@ -52,7 +56,7 @@ impl Browser {
         let settings = &self.saved.settings;
         let region = self.regions.sidebar();
 
-        let mut groups: Vec<Vec<AnyElement>> = vec![self.favorite_rows(cx)];
+        let mut groups = vec![vec![self.favorites(cx)]];
         if settings.show_drives {
             groups.push(
                 self.drives
@@ -117,7 +121,12 @@ impl Browser {
             .h_full()
             .text_size(px(13.5))
             .text_color(t.fg)
-            .child(super::scroll::vertical(places, None, t.fg2))
+            // A bar here would cover the current place's chip.
+            .child(
+                super::scroll::vertical(places, None, t.fg2)
+                    .without_bars()
+                    .marking(super::frame::edge(t, self.blurred)),
+            )
             .children(self.render_tray(window, cx))
             .child(self.sidebar_edge(cx))
     }
@@ -175,7 +184,7 @@ impl Browser {
     }
 
     /// The favorites, then the "Drop to pin" slot.
-    fn favorite_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn favorites(&self, cx: &mut Context<Self>) -> AnyElement {
         let home = places::home();
         let dragging = dragging_files(cx);
         let pinned = self.pinned_places();
@@ -215,14 +224,14 @@ impl Browser {
             })
             .collect();
         rows.insert(recent_at, self.recent_row(cx).into_any_element());
-        rows.push(
-            PinSlot {
+        let column = || div().flex().flex_col();
+        column()
+            .child(column().gap(theme::ROW_GAP).children(rows))
+            .child(PinSlot {
                 shown: dragging,
                 slot: self.drop_to_pin(cx),
-            }
-            .into_any_element(),
-        );
-        rows
+            })
+            .into_any_element()
     }
 
     /// A dashed slot that pins dropped folders last.
@@ -240,8 +249,8 @@ impl Browser {
             .rounded(px(6.))
             .border_1()
             .border_dashed()
-            .border_color(t.fg2)
-            .text_color(t.fg2)
+            .border_color(t.glass_fg2)
+            .text_color(t.glass_fg2)
             .child("Drop to pin")
             .drag_over::<DraggedFiles>(move |s, _, _, _| s.border_color(ink).text_color(ink))
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_color(ink).text_color(ink));
@@ -272,51 +281,30 @@ impl Browser {
             .min_w_0()
             .child(nav_label(drive.name.clone()))
             .children(detail.map(|d| {
-                div()
-                    .flex()
-                    .min_w_0()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(4.))
-                    .child(
-                        nav_label(d)
-                            .mt(px(1.))
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(if transfer.is_some() { t.fg } else { t.fg2 }),
-                    )
-                    .when_some(undo, |row, order| {
-                        row.child(
-                            div()
-                                .id(("drive-undo", order))
-                                .tab_index(0)
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .h(px(20.))
-                                .px(px(6.))
-                                .rounded(px(5.))
-                                .text_size(px(12.))
-                                .font_weight(STRONG)
-                                .hover(|s| s.bg(t.hover))
-                                .focus(|s| s.underline())
-                                .child("Undo")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    window.focus(&this.files_focus);
-                                    this.undo_order(order, cx);
-                                })),
-                        )
+                nav_label(d)
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(if transfer.is_some() {
+                        t.fg
+                    } else {
+                        t.glass_fg2
                     })
             }));
         let row = self
-            .row_base(id, on)
-            .h(px(DRIVE_H))
-            .gap(px(9.))
-            .pl(px(2.))
-            .pr(px(2.))
+            .gauge_row(id, on)
             .child(gauge(drive_glyph(drive), used, progress.is_some(), t))
             .child(text)
+            .when_some(undo, |row, order| {
+                row.child(
+                    text_button(("drive-undo", order), "Undo", t).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            window.focus(&this.files_focus);
+                            this.undo_order(order, cx);
+                        },
+                    )),
+                )
+            })
             .on_mouse_down(gpui::MouseButton::Right, {
                 let drive = drive.clone();
                 cx.listener(move |b, event: &gpui::MouseDownEvent, w, cx| {
@@ -366,14 +354,15 @@ impl Browser {
     /// and the shown tag wears a ring.
     fn tag_strip(&self, cx: &mut Context<Self>) -> Div {
         let t = &self.theme;
-        let (accent, hover) = (t.accent, t.hover);
+        let (ring, hover, pressed) = (t.focus, t.hover, t.pressed());
         div()
             .flex()
             .flex_none()
-            .items_center()
-            .h(px(NAV_ROW_H))
-            .px(px(3.))
-            .gap(px(2.))
+            .flex_wrap()
+            .content_center()
+            .min_h(px(NAV_ROW_H))
+            // The first dot sits under the place glyphs.
+            .pl(px(4.))
             .children(Tag::ALL.into_iter().map(|tag| {
                 let path = tagged::location(tag);
                 let on = self.is_current(&path);
@@ -391,12 +380,13 @@ impl Browser {
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .size(px(26.))
+                    .size(px(TAG_TARGET))
                     .rounded_full()
                     .border_2()
                     .border_color(if on { t.fg } else { transparent_black() })
                     .hover(move |s| s.bg(hover))
-                    .focus(move |s| s.border_color(accent))
+                    .active(move |s| s.bg(pressed))
+                    .focus(move |s| s.border_color(ring))
                     .tooltip(tip(tag.name(), t))
                     .child(dot);
                 self.opens(button, path, cx)
@@ -470,14 +460,14 @@ impl Browser {
             .pl(px(6.))
             .text_size(px(12.))
             .font_weight(FontWeight::NORMAL)
-            .text_color(self.theme.fg2)
+            .text_color(self.theme.glass_fg2)
             .child(text.into())
     }
 
     /// A small button at the end of a row, such as Eject.
     pub(super) fn row_button(&self, id: ElementId, icon: &str, size: f32) -> Stateful<Div> {
         let t = &self.theme;
-        let hover = t.hover;
+        let (ring, hover, pressed) = (t.focus, t.hover, t.pressed());
         div()
             .id(id)
             .flex()
@@ -486,8 +476,18 @@ impl Browser {
             .justify_center()
             .size(px(28.))
             .rounded(px(5.))
+            .border_2()
+            .border_color(transparent_black())
             .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(pressed))
+            .focus(move |s| s.border_color(ring))
             .child(line_icon(icon, size, t.fg2))
+    }
+
+    /// A place whose ring of used space stands where the others have their
+    /// glyph, centered on it and as far from its name.
+    pub(super) fn gauge_row(&self, id: ElementId, on: bool) -> Stateful<Div> {
+        self.row_base(id, on).h(px(DRIVE_H)).gap(px(7.)).px(px(2.))
     }
 
     /// The parts every place shares, from the shared navigation row.
@@ -529,7 +529,7 @@ impl Browser {
             )
     }
 
-    /// A quiet row at the end of a group, such as Add Account.
+    /// A quiet row at the end of a group, such as Add account.
     pub(super) fn quiet_row(
         &self,
         id: ElementId,
@@ -538,8 +538,10 @@ impl Browser {
     ) -> Stateful<Div> {
         let t = &self.theme;
         self.row_base(id, false)
-            .text_color(t.fg2)
-            .child(glyph_in(icon, t.fg2))
+            .h(px(QUIET_ROW_H))
+            .text_size(px(12.5))
+            .text_color(t.glass_fg2)
+            .child(glyph_in(icon, t.glass_fg2))
             .child(nav_label(name).flex_1().min_w_0())
     }
 
@@ -575,7 +577,7 @@ impl Browser {
     }
 }
 
-fn drive_glyph(drive: &Drive) -> &'static str {
+pub(super) fn drive_glyph(drive: &Drive) -> &'static str {
     if drive.mount.as_deref() == Some(std::path::Path::new("/")) {
         "drive-root"
     } else if drive.device.to_string_lossy().contains("mmcblk") {
@@ -612,49 +614,19 @@ pub(super) fn usage(total: u64, free: u64) -> String {
 
 /// A 28px ring of the `used` share around a drive's glyph. The arc starts
 /// at the top and runs clockwise. Without a share only the track shows.
+///
+/// The ring is an icon, since GPUI draws every frame that has a path in extra
+/// passes over the whole window.
 pub(super) fn gauge(icon: &'static str, used: Option<f32>, live: bool, t: &Theme) -> Div {
-    let (track, arc) = (t.line, if live { t.accent } else { t.fg2 });
-    let used = used.map(|u| u.clamp(0., 1.));
-    let ring = canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            const R: f32 = 12.5;
-            const WIDTH: f32 = 2.2;
-            let center = bounds.center();
-            let at = |turn: f32| {
-                let angle = turn * std::f32::consts::TAU;
-                center + point(px(R * angle.sin()), px(-R * angle.cos()))
-            };
-            let radii = point(px(R), px(R));
-            let stroke = |from: f32, to: f32| {
-                let mut path = PathBuilder::stroke(px(WIDTH));
-                path.move_to(at(from));
-                // Half turns at most, so a full circle stays well defined.
-                let mut start = from;
-                while start < to {
-                    let end = (start + 0.5).min(to);
-                    path.arc_to(radii, px(0.), false, true, at(end));
-                    start = end;
-                }
-                path.build().ok()
-            };
-            if let Some(path) = stroke(0., 1.) {
-                window.paint_path(path, track);
-            }
-            let Some(used) = used.filter(|&u| u > 0.005) else {
-                return;
-            };
-            if let Some(path) = stroke(0., used) {
-                window.paint_path(path, arc);
-            }
-            // Round caps.
-            for turn in [0., used] {
-                if let Some(cap) = dot(at(turn), WIDTH / 2.) {
-                    window.paint_path(cap, arc);
-                }
-            }
-        },
-    );
+    let ring = |share, color| {
+        svg()
+            .path(assets::ring(share))
+            .absolute()
+            .inset_0()
+            .size_full()
+            .text_color(color)
+    };
+    let arc = used.filter(|&used| used > 0.005);
     div()
         .relative()
         .flex()
@@ -662,31 +634,9 @@ pub(super) fn gauge(icon: &'static str, used: Option<f32>, live: bool, t: &Theme
         .items_center()
         .justify_center()
         .size(px(28.))
-        .child(ring.absolute().inset_0())
+        .child(ring(1., t.fg.opacity(0.26)))
+        .children(arc.map(|used| ring(used, if live { t.accent } else { t.fg2 })))
         .child(line_icon(icon, 12., glyph_ink(t)))
-}
-
-/// A filled circle of `radius` around `center`.
-fn dot(center: gpui::Point<Pixels>, radius: f32) -> Option<gpui::Path<Pixels>> {
-    let mut path = PathBuilder::fill();
-    let radii = point(px(radius), px(radius));
-    path.move_to(center - point(px(radius), px(0.)));
-    path.arc_to(
-        radii,
-        px(0.),
-        false,
-        true,
-        center + point(px(radius), px(0.)),
-    );
-    path.arc_to(
-        radii,
-        px(0.),
-        false,
-        true,
-        center - point(px(radius), px(0.)),
-    );
-    path.close();
-    path.build().ok()
 }
 
 /// The "Drop to pin" slot, which opens while files are dragged and closes
@@ -704,8 +654,7 @@ impl RenderOnce for PinSlot {
             p.set(self.shown);
             p.tick(window, cx)
         });
-        // Takes back the gap before it, so it adds no space while closed.
-        div().mt(-theme::ROW_GAP).when_some(progress, |d, p| {
+        div().when_some(progress, |d, p| {
             d.h((px(NAV_ROW_H) + theme::ROW_GAP) * p)
                 .pt(theme::ROW_GAP)
                 .overflow_hidden()

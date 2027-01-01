@@ -3,13 +3,19 @@
 //! `ffmpeg`/`ffprobe`; when a helper is missing the function returns `None`.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Read};
+use std::io::{self, BufReader, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+use image::metadata::Orientation;
+use image::{
+    DynamicImage, GrayImage, ImageDecoder, ImageFormat, ImageReader, ImageResult, Limits, RgbImage,
+};
+use jpeg_decoder::{CodingProcess, PixelFormat};
 
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
 const VIDEO_EXTS: &[&str] = &[
@@ -18,7 +24,7 @@ const VIDEO_EXTS: &[&str] = &[
 ];
 
 /// Bump when thumbnail output changes so old cache entries are ignored.
-const CACHE_VERSION: u64 = 1;
+const CACHE_VERSION: u64 = 2;
 const CACHE_MAX_FILES: usize = 4000;
 const PRUNE_EVERY: u64 = 64;
 const HELPER_TIMEOUT: Duration = Duration::from_secs(15);
@@ -101,11 +107,7 @@ fn thumbnail_in(cache: &Path, path: &Path, max_px: u32) -> Option<PathBuf> {
 }
 
 fn cache_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    let dir = base.join("lark").join("thumbnails");
+    let dir = dirs::cache_dir()?.join("lark").join("thumbnails");
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -155,57 +157,117 @@ fn prune(cache: &Path, keep: usize) {
     }
 }
 
-fn decode_limits() -> image::Limits {
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(IMAGE_MAX_SIDE);
-    limits.max_image_height = Some(IMAGE_MAX_SIDE);
-    limits.max_alloc = Some(IMAGE_MAX_ALLOC);
-    limits
-}
-
 /// Opens `path` for reading only if it is a regular file. The open does not block, so a
 /// FIFO named like an image is rejected instead of waiting forever for a writer; the type
 /// check runs on the opened handle, so a file swapped in after a path check can't slip by.
-fn open_regular(path: &Path) -> Option<File> {
+pub fn open_regular(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    file.metadata().ok()?.is_file().then_some(file)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
-/// An image reader on a regular file, format guessed from content, then from the extension.
-fn image_reader(path: &Path) -> Option<image::ImageReader<BufReader<File>>> {
-    let mut reader = image::ImageReader::new(BufReader::new(open_regular(path)?));
-    if let Ok(format) = image::ImageFormat::from_path(path) {
+/// Opens an image, format guessed from content, then from the extension. Also returns the
+/// turn that sets its stored pixels upright; unreadable metadata counts as upright.
+pub fn image_decoder(path: &Path, limits: Limits) -> ImageResult<(impl ImageDecoder, Orientation)> {
+    let mut reader = ImageReader::new(BufReader::new(open_regular(path)?));
+    if let Ok(format) = ImageFormat::from_path(path) {
         reader.set_format(format);
     }
-    reader.with_guessed_format().ok()
+    reader.limits(limits);
+    let mut decoder = reader.with_guessed_format()?.into_decoder()?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    Ok((decoder, orientation))
+}
+
+fn decode(path: &Path) -> ImageResult<(DynamicImage, Orientation)> {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(IMAGE_MAX_SIDE);
+    limits.max_image_height = Some(IMAGE_MAX_SIDE);
+    limits.max_alloc = Some(IMAGE_MAX_ALLOC);
+    let (mut decoder, orientation) = image_decoder(path, limits.clone())?;
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    Ok((DynamicImage::from_decoder(decoder)?, orientation))
+}
+
+fn image_dimensions(path: &Path) -> ImageResult<(u32, u32)> {
+    let (decoder, orientation) = image_decoder(path, Limits::default())?;
+    let (width, height) = decoder.dimensions();
+    Ok(match orientation.to_exif() {
+        5..=8 => (height, width),
+        _ => (width, height),
+    })
+}
+
+/// A JPEG decoded at an eighth, a quarter or half its size, still at least twice
+/// `max_px` a side, which skips most of the work for a large photo. None for
+/// other formats and for the rare pixel layouts `decode` handles.
+fn decode_reduced(path: &Path, max_px: u32) -> Option<(DynamicImage, Orientation)> {
+    let file = BufReader::new(open_regular(path).ok()?);
+    let reader = ImageReader::new(file).with_guessed_format().ok()?;
+    if reader.format() != Some(ImageFormat::Jpeg) {
+        return None;
+    }
+    let mut jpeg = jpeg_decoder::Decoder::new(reader.into_inner());
+    jpeg.read_info().ok()?;
+    let info = jpeg.info()?;
+    let color = match info.pixel_format {
+        PixelFormat::RGB24 => true,
+        PixelFormat::L8 => false,
+        _ => return None,
+    };
+    // A progressive file is held at full size whatever the scale.
+    let full = u64::from(info.width) * u64::from(info.height);
+    let full = full * info.pixel_format.pixel_bytes() as u64;
+    if u32::from(info.width.max(info.height)) > IMAGE_MAX_SIDE
+        || full > IMAGE_MAX_ALLOC
+        || info.coding_process == CodingProcess::Lossless
+    {
+        return None;
+    }
+    let least = |side: u16| side.min(u16::try_from(max_px * 2).unwrap_or(u16::MAX));
+    let (width, height) = jpeg.scale(least(info.width), least(info.height)).ok()?;
+    let pixels = jpeg.decode().ok()?;
+    let orientation = jpeg.exif_data().and_then(Orientation::from_exif_chunk);
+    let (width, height) = (width.into(), height.into());
+    let img = if color {
+        RgbImage::from_raw(width, height, pixels)?.into()
+    } else {
+        GrayImage::from_raw(width, height, pixels)?.into()
+    };
+    Some((img, orientation.unwrap_or(Orientation::NoTransforms)))
 }
 
 fn render_image(path: &Path, out: &Path, max_px: u32) -> bool {
-    let decoded = image_reader(path).and_then(|mut r| {
-        r.limits(decode_limits());
-        r.decode().ok()
-    });
-    let Some(img) = decoded else {
+    let reduced = decode_reduced(path, max_px);
+    let Some((img, orientation)) = reduced.or_else(|| decode(path).ok()) else {
         return false;
     };
-    let img = if img.width() > max_px || img.height() > max_px {
+    // Shrinks first, so there is less to turn.
+    let mut img = if img.width() > max_px || img.height() > max_px {
         img.thumbnail(max_px, max_px)
     } else {
         img
     };
+    img.apply_orientation(orientation);
     img.into_rgba8()
-        .save_with_format(out, image::ImageFormat::Png)
+        .save_with_format(out, ImageFormat::Png)
         .is_ok()
 }
 
 /// Renders page one to `<stem>.png`.
 fn render_pdf(path: &Path, stem: &Path, max_px: u32) -> bool {
     run(Command::new("pdftoppm")
-        .args(["-f", "1", "-l", "1", "-singlefile", "-png", "-scale-to"])
+        .args(["-f", "1", "-l", "1", "-singlefile", "-cropbox", "-png"])
+        .arg("-scale-to")
         .arg(max_px.to_string())
         .arg(path)
         .arg(stem))
@@ -272,7 +334,7 @@ fn output(cmd: &mut Command) -> Option<Vec<u8>> {
 
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     match kind(path)? {
-        Kind::Image => image_reader(path)?.into_dimensions().ok(),
+        Kind::Image => image_dimensions(path).ok(),
         Kind::Video => video_dimensions(&path.canonicalize().ok()?),
         Kind::Pdf => None,
     }
@@ -299,7 +361,8 @@ fn video_dimensions(path: &Path) -> Option<(u32, u32)> {
 /// and special files.
 pub fn text_preview(path: &Path) -> Option<String> {
     let mut buf = Vec::with_capacity(TEXT_PREVIEW_BYTES);
-    open_regular(path)?
+    open_regular(path)
+        .ok()?
         .take(TEXT_PREVIEW_BYTES as u64)
         .read_to_end(&mut buf)
         .ok()?;
@@ -391,6 +454,100 @@ mod tests {
             .filter(|e| e.path().to_string_lossy().contains(".tmp"))
             .count();
         assert_eq!(leftovers, 0);
+    }
+
+    /// A JPEG of `side` px with the frame marker `coding` and hardly any data.
+    fn hollow_jpeg(coding: u8, side: u16) -> Vec<u8> {
+        let segment = |marker: u8, body: &[u8]| {
+            let len = (body.len() as u16 + 2).to_be_bytes();
+            [&[0xff, marker], &len[..], body].concat()
+        };
+        let side = side.to_be_bytes();
+        let frame = [
+            &[8],
+            &side[..],
+            &side,
+            &[3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0],
+        ]
+        .concat();
+        let mut codes = [0; 18];
+        codes[1] = 1;
+        [
+            vec![0xff, 0xd8],
+            segment(0xdb, &[&[0][..], &[1; 64]].concat()),
+            segment(coding, &frame),
+            segment(0xc4, &codes),
+            segment(0xda, &[3, 1, 0, 2, 0, 3, 0, 0, 0, 0]),
+            vec![0; 64],
+            vec![0xff, 0xd9],
+        ]
+        .concat()
+    }
+
+    /// The first would take 2.4 GB to decode. The reduced decoder returns a
+    /// lossless file's pixels at full size, whatever scale it reports.
+    #[test]
+    fn huge_progressive_and_lossless_jpegs_have_no_thumbnail() {
+        let dir = tempfile::tempdir().unwrap();
+        for (coding, side) in [(0xc2, 20_000), (0xc3, 2048)] {
+            let path = dir.path().join("hollow.jpg");
+            std::fs::write(&path, hollow_jpeg(coding, side)).unwrap();
+            let done = render_image(&path, &dir.path().join("out.png"), 192);
+            assert!(!done, "{coding:x}");
+        }
+    }
+
+    /// Photos take the reduced path, so it must agree with the full decoder.
+    #[test]
+    fn a_reduced_jpeg_matches_the_full_decode() {
+        let dir = TempDir::new();
+        let src = dir.0.join("photo.jpg");
+        let shade = |x: u32, y: u32| [(x / 8) as u8, (y / 6) as u8, 90];
+        image::RgbImage::from_fn(1600, 1200, |x, y| image::Rgb(shade(x, y)))
+            .save(&src)
+            .unwrap();
+        let (reduced, _) = decode_reduced(&src, 128).unwrap();
+        assert!(
+            (256..1600).contains(&reduced.width()),
+            "{}",
+            reduced.width()
+        );
+
+        let small = reduced.thumbnail(128, 128).into_rgb8();
+        let full = decode(&src).unwrap().0.thumbnail(128, 128).into_rgb8();
+        assert_eq!(small.dimensions(), (128, 96));
+        for (a, b) in small.pixels().zip(full.pixels()) {
+            assert!((0..3).all(|c| a[c].abs_diff(b[c]) <= 6), "{a:?} {b:?}");
+        }
+
+        let png = dir.0.join("plain.png");
+        write_png(&png, 300, 150);
+        assert!(decode_reduced(&png, 64).is_none());
+    }
+
+    #[test]
+    fn thumbnails_and_dimensions_follow_exif_orientation() {
+        use image::ImageEncoder;
+        let dir = TempDir::new();
+        let src = dir.0.join("phone.jpg");
+        // Stored as 40 x 20, red on the left. Orientation 6 turns it a quarter right.
+        let pixels = image::RgbImage::from_fn(40, 20, |x, _| {
+            image::Rgb(if x < 20 { [220, 0, 0] } else { [0, 0, 220] })
+        });
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(File::create(&src).unwrap());
+        encoder
+            .set_exif_metadata(
+                b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".to_vec(),
+            )
+            .unwrap();
+        encoder.encode_image(&pixels).unwrap();
+
+        assert_eq!(dimensions(&src), Some((20, 40)));
+        let thumb = image::open(thumbnail_in(&dir.0, &src, 256).unwrap()).unwrap();
+        let thumb = thumb.to_rgb8();
+        assert_eq!(thumb.dimensions(), (20, 40));
+        assert!(thumb.get_pixel(10, 5)[0] > 150, "the red half is on top");
+        assert!(thumb.get_pixel(10, 35)[2] > 150, "the blue half is below");
     }
 
     #[test]

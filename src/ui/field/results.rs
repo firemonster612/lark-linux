@@ -2,7 +2,10 @@
 //! folders to go to, a search of all of Home and commands. Pure, so it tests
 //! without a window.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+
+use crate::browse::format;
 
 /// Rows each group shows at most.
 const FILES: usize = 4;
@@ -26,12 +29,15 @@ pub(super) enum Pick {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Row {
     pub title: String,
+    /// The part of the title that matches the text.
+    pub hit: Option<Range<usize>>,
     pub hint: String,
     pub pick: Pick,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Group {
+    /// Empty over the search of Home, which says what it is.
     pub label: String,
     pub rows: Vec<Row>,
 }
@@ -58,6 +64,21 @@ pub(super) fn matches(name: &str, query: &str) -> bool {
     name.to_lowercase().contains(&query.to_lowercase())
 }
 
+/// Where `name` matches a query that isn't empty.
+fn hit(name: &str, query: &str) -> Option<Range<usize>> {
+    let query = query.to_lowercase();
+    let mut lower = String::new();
+    // The character of `name` behind each byte of `lower`. Lowercase can be
+    // longer or shorter.
+    let mut behind = Vec::new();
+    for (at, c) in name.char_indices() {
+        lower.extend(c.to_lowercase());
+        behind.resize(lower.len(), at..at + c.len_utf8());
+    }
+    let at = lower.find(&query).filter(|_| !query.is_empty())?;
+    Some(behind[at].start..behind[at + query.len() - 1].end)
+}
+
 /// The groups for text that is not a path. Groups without rows are left out.
 pub(super) fn groups(s: &Sources) -> Vec<Group> {
     let text = s.text.trim();
@@ -65,6 +86,7 @@ pub(super) fn groups(s: &Sources) -> Vec<Group> {
     if !text.is_empty() {
         let rows = s.files.iter().take(FILES).map(|(name, path, size)| Row {
             title: name.to_string(),
+            hit: hit(name, text),
             hint: size.clone(),
             pick: Pick::File(path.to_path_buf()),
         });
@@ -80,18 +102,19 @@ pub(super) fn groups(s: &Sources) -> Vec<Group> {
         seen.push(path);
         let title = (s.label)(path);
         if matches(&title, text) {
-            folders.push(folder_row(path, title, s.label));
+            folders.push(folder_row(path, title, text, s.label));
         }
     }
     push(&mut out, "Go to".into(), folders);
 
     if !text.is_empty() {
         let row = Row {
-            title: format!("Search everywhere for \"{text}\""),
-            hint: "All of Home".into(),
+            title: format!("Search all of Home for \"{text}\""),
+            hit: None,
+            hint: String::new(),
             pick: Pick::Everywhere(text.to_string()),
         };
-        push(&mut out, "Find everywhere".into(), vec![row]);
+        push(&mut out, String::new(), vec![row]);
     }
 
     // With no command named like the text, the first few still show what
@@ -106,6 +129,7 @@ pub(super) fn groups(s: &Sources) -> Vec<Group> {
     }
     let rows = commands.into_iter().map(|(i, name, keys)| Row {
         title: (*name).into(),
+        hit: hit(name, text),
         hint: keys.clone(),
         pick: Pick::Command(*i),
     });
@@ -151,20 +175,20 @@ pub(super) fn path_groups(
     found.sort_by_key(|&(later, path)| (later, path.file_name().map(|n| n.to_ascii_lowercase())));
     let mut rows: Vec<Row> = Vec::new();
     if partial.is_empty() {
-        rows.push(folder_row(dir, label(dir), label));
+        rows.push(folder_row(dir, label(dir), "", label));
     }
     rows.extend(
         found
             .into_iter()
             .take(PATHS)
-            .map(|(_, path)| folder_row(path, file_name(path), label)),
+            .map(|(_, path)| folder_row(path, format::file_name(path), partial, label)),
     );
     let mut out = Vec::new();
     push(&mut out, "Go to".into(), rows);
     out
 }
 
-fn folder_row(path: &Path, title: String, label: &dyn Fn(&Path) -> String) -> Row {
+fn folder_row(path: &Path, title: String, query: &str, label: &dyn Fn(&Path) -> String) -> Row {
     let hint = match path.parent() {
         Some(parent) if Some(path) != dirs::home_dir().as_deref() => {
             format!("in {}", label(parent))
@@ -172,17 +196,11 @@ fn folder_row(path: &Path, title: String, label: &dyn Fn(&Path) -> String) -> Ro
         _ => String::new(),
     };
     Row {
+        hit: hit(&title, query),
         title,
         hint,
         pick: Pick::Folder(path.to_path_buf()),
     }
-}
-
-fn file_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || path.display().to_string(),
-        |n| n.to_string_lossy().into(),
-    )
 }
 
 fn push(out: &mut Vec<Group>, label: String, rows: Vec<Row>) {
@@ -205,7 +223,7 @@ mod tests {
     use super::*;
 
     fn label(path: &Path) -> String {
-        file_name(path)
+        format::file_name(path)
     }
 
     fn sources<'a>(text: &'a str, files: Vec<(&'a str, &'a Path, String)>) -> Sources<'a> {
@@ -253,6 +271,17 @@ mod tests {
     }
 
     #[test]
+    fn a_hit_is_the_matching_part_of_the_name_as_written() {
+        let part = |name: &'static str, query| hit(name, query).map(|at| &name[at]);
+        assert_eq!(part("Harbor-Study.PNG", "study.p"), Some("Study.P"));
+        assert_eq!(part("Año Nuevo", "ño n"), Some("ño N"));
+        // Lowercase İ is two characters, three bytes long.
+        assert_eq!(part("İstanbul", "stan"), Some("stan"));
+        assert_eq!(part("notes", ""), None);
+        assert_eq!(part("notes", "x"), None);
+    }
+
+    #[test]
     fn groups_come_in_order_and_skip_empty_ones() {
         let (a, b) = (Path::new("/x/harbor-1.png"), Path::new("/x/harbor-2.png"));
         let files = vec![
@@ -268,10 +297,7 @@ mod tests {
                     vec!["harbor-1.png".into(), "harbor-2.png".into()]
                 ),
                 ("Go to".into(), vec!["Harbor".into(), "Charts".into()]),
-                (
-                    "Find everywhere".into(),
-                    vec!["Search everywhere for \"har\"".into()]
-                ),
+                (String::new(), vec!["Search all of Home for \"har\"".into()]),
                 (
                     "Commands".into(),
                     vec!["New folder".into(), "Show hidden files".into()]

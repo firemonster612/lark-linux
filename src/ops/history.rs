@@ -1,17 +1,15 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions, Permissions};
 use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 
-use super::control::Gate;
 use super::placed::{Fingerprint, RenameProof, TreeStamp};
 use super::transfer::{open_dir, run_steps, Expected, Step};
 use super::{
-    fail, invalid, rename_noreplace, trash, trash_dir, Batch, Conflict, Control, Placed, Restored,
-    Rewrite,
+    fail, invalid, rename_noreplace, trash, trash_dir, Batch, Conflict, Control, Failure, Placed,
+    Restored, Rewrite,
 };
 
 /// An identity-checked file operation and the information needed to reverse it.
@@ -54,11 +52,10 @@ impl Change {
         }
     }
 
-    pub fn forget_restored(&mut self, batch: &Batch) -> bool {
+    /// Whether this would put back one of the trashed `paths`.
+    pub fn restores(&self, paths: &HashSet<&Path>) -> bool {
         match self {
-            Self::Restore(item) | Self::RestoreMerged(item) => {
-                batch.done.iter().any(|(from, _)| from == &item.to)
-            }
+            Self::Restore(item) | Self::RestoreMerged(item) => paths.contains(item.to.as_path()),
             _ => false,
         }
     }
@@ -84,36 +81,31 @@ pub fn replay_tracked(
     redo: bool,
     mut progress: impl FnMut(u64, u64),
 ) -> Replay {
-    replay_with(changes, &trash_dir(), redo, control.into(), &mut progress)
+    replay_with(changes, &trash_dir(), redo, control, &mut progress)
 }
 
 pub(super) fn replay_at(changes: Vec<Change>, home: &Path, redo: bool) -> Replay {
-    replay_with(
-        changes,
-        home,
-        redo,
-        (&AtomicBool::new(false)).into(),
-        &mut |_, _| {},
-    )
+    replay_with(changes, home, redo, &Control::default(), &mut |_, _| {})
 }
 
 fn replay_with(
     changes: Vec<Change>,
     home: &Path,
     redo: bool,
-    gate: Gate,
+    control: &Control,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Replay {
     let mut out = Replay::default();
+    let mounts = trash::mount_points().unwrap_or_default();
     if redo {
-        if let Err((path, error)) = preflight(&changes, home) {
+        if let Err((path, error)) = preflight(&changes, home, &mounts) {
             out.batch.fail(&path, error);
             out.pending = changes;
             return out;
         }
     }
     for change in changes {
-        if gate.stopped() {
+        if control.stopped() {
             if let Some(path) = change.move_source() {
                 out.batch.skipped.push(path.to_owned());
             }
@@ -159,6 +151,8 @@ fn replay_with(
                 })
             }
             Change::Mode { .. } => fs::symlink_metadata(&item.to).is_ok_and(|m| item.matches(&m)),
+            // `move_back` reads the tree itself, right before it moves it.
+            Change::Move(_) => true,
             _ => item.unchanged(),
         };
         if !unchanged {
@@ -174,7 +168,13 @@ fn replay_with(
             continue;
         }
         let result = match &change {
-            Change::Move(_) => move_back(item, gate, progress),
+            Change::Move(_) => match move_back(item, control, progress) {
+                Err(failure) if failure.changed => {
+                    out.batch.failed.push(failure);
+                    continue;
+                }
+                moved => moved.map_err(|failure| failure.error),
+            },
             Change::Trash(_) | Change::TrashMerged(_) => {
                 let emptied;
                 let before_trash = if matches!(change, Change::TrashMerged(_)) {
@@ -184,7 +184,7 @@ fn replay_with(
                 } else {
                     item
                 };
-                trash::trash_one(home, &item.to)
+                trash::trash_one(home, &item.to, &mounts)
                     .map(|to| Placed {
                         from: item.to.clone(),
                         ..before_trash.moved_to(to)
@@ -192,7 +192,10 @@ fn replay_with(
                     .map_err(|e| fail("Cannot trash", &item.to, e))
             }
             Change::Restore(_) | Change::RestoreMerged(_) => trash::restore_item(&item.to, false)
-                .map(|to| Placed::new(item.to.clone(), to))
+                .map(|to| Placed {
+                    from: item.to.clone(),
+                    ..item.moved_to(to)
+                })
                 .map_err(|e| fail("Cannot restore", &item.to, e)),
             Change::Mode { permissions, .. } => {
                 let root = item.print.expect("checked permissions").root;
@@ -237,7 +240,7 @@ fn replay_with(
                 out.batch.done.push(pair);
                 out.inverse.push(inverse);
             }
-            Err(_) if gate.cancelled() => {
+            Err(_) if control.is_cancelled() => {
                 out.batch.skipped.push(item.to.clone());
                 out.pending.push(change);
             }
@@ -286,7 +289,7 @@ fn replay_rewrite(mut rewrite: Box<Rewrite>, out: &mut Replay) {
 
 /// Check the full redo before an earlier change can displace an item. Entries
 /// record which names the preceding steps will vacate or fill.
-fn preflight(changes: &[Change], home: &Path) -> Result<(), (PathBuf, String)> {
+fn preflight(changes: &[Change], home: &Path, mounts: &[PathBuf]) -> Result<(), (PathBuf, String)> {
     let mut occupied = HashMap::new();
     let mut folders = HashSet::new();
     let check = |item: &Placed| {
@@ -396,7 +399,7 @@ fn preflight(changes: &[Change], home: &Path) -> Result<(), (PathBuf, String)> {
                 Some(target)
             }
             Change::Trash(_) | Change::TrashMerged(_) => {
-                trash::check_trash(home, &item.to)
+                trash::check_trash(home, &item.to, mounts)
                     .map_err(|e| (item.to.clone(), fail("Cannot trash", &item.to, e)))?;
                 None
             }
@@ -418,32 +421,24 @@ fn check_parent(path: &Path) -> Result<(), (PathBuf, String)> {
 
 fn move_back(
     item: &Placed,
-    gate: Gate,
+    control: &Control,
     progress: &mut dyn FnMut(u64, u64),
-) -> Result<Placed, String> {
-    let (parent, name) = item
-        .from
-        .parent()
-        .zip(item.from.file_name())
-        .ok_or_else(|| format!("Cannot move {} back", item.to.display()))?;
-    let mut step = Step::new(&item.to, open_dir(parent)?, name, Expected::Undo(item));
+) -> Result<Placed, Failure> {
+    let mut batch = Batch::default();
+    let cannot = || format!("Cannot move {} back", item.to.display());
+    let target = item.from.parent().zip(item.from.file_name());
+    let target = target
+        .ok_or_else(cannot)
+        .and_then(|(parent, name)| Ok((open_dir(parent)?, name)));
+    let (parent, name) = target.map_err(|error| Failure::new(&item.to, error))?;
+    let mut step = Step::new(&item.to, parent, name, Expected::Undo(item));
     // Keep an occupied original path intact and keep the undo action for retry.
     step.conflict = Conflict::Replace;
-    let mut batch = Batch::default();
     let mut placed = Vec::new();
-    run_steps(
-        vec![step],
-        true,
-        gate,
-        progress,
-        &mut batch,
-        Some(&mut placed),
-    );
+    run_steps(vec![step], true, control, progress, &mut batch, &mut placed);
     placed.pop().ok_or_else(|| {
-        batch.failed.into_iter().next().map_or_else(
-            || format!("Cannot move {} back", item.to.display()),
-            |failure| failure.error,
-        )
+        let failed = batch.failed.into_iter().next();
+        failed.unwrap_or_else(|| Failure::new(&item.to, cannot()))
     })
 }
 
@@ -467,53 +462,97 @@ fn record_proof(item: &Placed, placed: &Placed, restored: &mut Restored) {
     }
 }
 
+/// Renames still to undo, in order. An item waits while another one still
+/// holds the name it goes back to. At most one item waits for each name, since
+/// the old names were all different.
+struct Renames {
+    items: Vec<Option<Placed>>,
+    ready: VecDeque<usize>,
+    waiting: HashMap<PathBuf, usize>,
+    /// The first item that may be left when only cycles are.
+    next: usize,
+}
+
+impl Renames {
+    fn new(items: Vec<Placed>) -> Self {
+        let held: HashSet<&Path> = items.iter().map(|item| item.to.as_path()).collect();
+        let (mut ready, mut waiting) = (VecDeque::new(), HashMap::new());
+        for (at, item) in items.iter().enumerate() {
+            if held.contains(item.from.as_path()) {
+                waiting.insert(item.from.clone(), at);
+            } else {
+                ready.push_back(at);
+            }
+        }
+        Self {
+            ready,
+            waiting,
+            items: items.into_iter().map(Some).collect(),
+            next: 0,
+        }
+    }
+
+    /// The next item whose old name no other item holds.
+    fn take_ready(&mut self) -> Option<Placed> {
+        let at = self.ready.pop_front()?;
+        self.items[at].take()
+    }
+
+    /// With nothing ready, an item of a cycle, to move aside and put back at `at`.
+    fn take_waiting(&mut self) -> Option<(usize, Placed)> {
+        while let Some(slot) = self.items.get_mut(self.next) {
+            self.next += 1;
+            if let Some(item) = slot.take() {
+                return Some((self.next - 1, item));
+            }
+        }
+        None
+    }
+
+    /// No item holds `name` anymore.
+    fn vacated(&mut self, name: &Path) {
+        self.ready.extend(self.waiting.remove(name));
+    }
+}
+
 /// Records a batch rename as one item. The old names can form a cycle.
 fn replay_renames(items: Vec<Placed>, out: &mut Replay) {
-    let mut remaining = Vec::new();
+    let mut unchanged = Vec::new();
     let mut reversed = Vec::new();
-    let mut staged = Vec::new();
+    let mut staged: HashMap<PathBuf, Placed> = HashMap::new();
     let mut staging_dirs = Vec::new();
     for item in items {
         if item.unchanged() {
-            remaining.push(item);
+            unchanged.push(item);
         } else {
             out.batch.reject(&item.to);
         }
     }
-    while !remaining.is_empty() {
-        let ready = remaining
-            .iter()
-            .position(|item| !remaining.iter().any(|other| other.to == item.from));
-        if let Some(i) = ready {
-            let item = remaining.remove(i);
-            match move_back(&item, (&AtomicBool::new(false)).into(), &mut |_, _| {}) {
-                Ok(placed) => {
-                    let source = staged
-                        .iter()
-                        .find(|(path, _)| path == &item.to)
-                        .map_or_else(
-                            || item.to.clone(),
-                            |(_, original): &(_, Placed)| original.to.clone(),
-                        );
-                    let mut placed = placed;
+    let mut renames = Renames::new(unchanged);
+    loop {
+        if let Some(item) = renames.take_ready() {
+            renames.vacated(&item.to);
+            let original = staged.get(&item.to);
+            match move_back(&item, &Control::default(), &mut |_, _| {}) {
+                Ok(mut placed) => {
+                    let source = original.map_or(&item.to, |original| &original.to).clone();
                     placed.from = source.clone();
                     record_proof(&item, &placed, &mut out.restored);
                     out.batch.done.push((source, placed.to.clone()));
                     reversed.push(placed);
                 }
-                Err(error) => {
+                Err(failure) => {
                     let mut item = item;
-                    if let Some((_, original)) = staged.iter().find(|(path, _)| path == &item.to) {
+                    if let Some(original) = original {
                         if item.unchanged() && rename_noreplace(&item.to, &original.to).is_ok() {
                             item = Placed::new(item.from, original.to.clone());
                         }
                     }
-                    out.batch.fail(&item.to, error);
+                    out.batch.fail(&item.to, failure.error);
                     out.pending.push(Change::Move(item));
                 }
             }
-        } else {
-            let item = remaining.remove(0);
+        } else if let Some((at, item)) = renames.take_waiting() {
             let actual = item.to.clone();
             let result = (|| {
                 if !item.unchanged() {
@@ -529,15 +568,15 @@ fn replay_renames(items: Vec<Placed>, out: &mut Replay) {
                 // or expose its path in a failure if another process blocks it.
                 Ok((dest, temp))
             })();
+            renames.vacated(&actual);
             match result {
                 Ok((dest, temp)) => {
                     let mut moved = Placed::new(item.from.clone(), dest.clone());
                     moved.before_rename = item.before_rename;
-                    staged.push((dest, item));
-                    remaining.push(moved);
-                    let result = temp.keep();
+                    staged.insert(dest, item);
+                    renames.items[at] = Some(moved);
                     // Removed after all the reserved names have been resolved.
-                    staging_dirs.push(result);
+                    staging_dirs.push(temp.keep());
                 }
                 Err(error) => {
                     out.batch
@@ -545,6 +584,8 @@ fn replay_renames(items: Vec<Placed>, out: &mut Replay) {
                     out.pending.push(Change::Move(item));
                 }
             }
+        } else {
+            break;
         }
     }
     for directory in staging_dirs {

@@ -23,6 +23,7 @@ const LINE_ICONS: &[(&str, &[&str])] = &[
     ("back", &["go-previous-symbolic", "go-previous"]),
     ("forward", &["go-next-symbolic", "go-next"]),
     ("up", &["go-up-symbolic", "go-up"]),
+    ("down", &["go-down-symbolic", "go-down"]),
     ("list", &["view-list-symbolic", "view-list-details", "view-list"]),
     ("columns", &["view-file-columns-symbolic", "view-file-columns", "view-column-symbolic", "view-dual-symbolic"]),
     ("search", &["system-search-symbolic", "edit-find-symbolic", "edit-find"]),
@@ -73,7 +74,7 @@ const LINE_ICONS: &[(&str, &[&str])] = &[
     ("new-window", &["window-new-symbolic", "window-new", "tab-new"]),
     ("terminal", &["utilities-terminal-symbolic", "utilities-terminal", "system-run-symbolic"]),
     ("favorite", &["bookmark-new-symbolic", "bookmark-new", "starred-symbolic"]),
-    ("duplicate", &["edit-duplicate-symbolic", "edit-duplicate", "edit-copy-symbolic", "edit-copy"]),
+    ("duplicate", &["window-duplicate-symbolic", "window-duplicate", "edit-duplicate-symbolic", "edit-duplicate"]),
     ("new-tab", &["tab-new-symbolic", "tab-new"]),
     ("minimize", &["window-minimize-symbolic", "window-minimize"]),
     ("maximize", &["window-maximize-symbolic", "window-maximize"]),
@@ -82,8 +83,12 @@ const LINE_ICONS: &[(&str, &[&str])] = &[
     ("google-drive", &["google-drive-symbolic", "google-drive", "folder-gdrive", "folder-cloud-symbolic", "weather-overcast-symbolic"]),
     ("onedrive", &["onedrive-symbolic", "onedrive", "folder-onedrive", "folder-cloud-symbolic", "weather-overcast-symbolic"]),
     ("offline", &["folder-download-symbolic", "download-symbolic", "go-down-symbolic", "go-down"]),
-    ("cloud-error", &["dialog-warning-symbolic", "dialog-error-symbolic", "dialog-error"]),
+    ("cloud-error", &["dialog-warning-symbolic", "emblem-important-symbolic", "messagebox_warning-symbolic", "dialog-error-symbolic"]),
     ("pause", &["media-playback-pause-symbolic", "media-playback-pause"]),
+    ("replay", &["media-playlist-repeat-symbolic", "media-playlist-repeat", "view-refresh-symbolic", "view-refresh"]),
+    ("volume-high", &["audio-volume-high-symbolic", "audio-volume-high"]),
+    ("volume-low", &["audio-volume-low-symbolic", "audio-volume-low"]),
+    ("volume-muted", &["audio-volume-muted-symbolic", "audio-volume-muted"]),
     ("cloud", &["folder-cloud-symbolic", "weather-overcast-symbolic", "folder-cloud"]),
     ("network", &["network-workgroup-symbolic", "folder-network-symbolic", "network-workgroup", "folder-remote"]),
     ("refresh", &["view-refresh-symbolic", "view-refresh"]),
@@ -102,6 +107,7 @@ const LINE_ICONS: &[(&str, &[&str])] = &[
     ("details", &["documentinfo-symbolic", "info-outline-symbolic", "dialog-information-symbolic", "documentinfo", "dialog-information"]),
     ("view-icons", &["view-list-icons-symbolic", "view-app-grid-symbolic", "view-grid-symbolic", "view-list-icons"]),
     ("view-list", &["view-list-details-symbolic", "view-list-symbolic", "view-list-details"]),
+    ("more", &["overflow-menu-symbolic", "view-more-symbolic", "view-more-horizontal-symbolic", "overflow-menu"]),
     ("add", &["list-add-symbolic", "list-add"]),
     ("document-open", &["document-open-symbolic", "document-open"]),
     ("open-with", &["system-run-symbolic", "system-run", "document-open-symbolic"]),
@@ -120,6 +126,8 @@ const LINE_ICONS: &[(&str, &[&str])] = &[
     ("select-all", &["edit-select-all-symbolic", "edit-select-all"]),
     ("undo", &["edit-undo-symbolic", "edit-undo"]),
     ("recent", &["document-open-recent-symbolic", "document-open-recent", "view-history-symbolic"]),
+    ("zoom-in", &["zoom-in-symbolic", "zoom-in"]),
+    ("zoom-out", &["zoom-out-symbolic", "zoom-out"]),
     ("pin", &["window-pin-symbolic", "pin-symbolic", "window-pin", "pin"]),
     ("keyboard", &["input-keyboard-symbolic", "input-keyboard", "preferences-desktop-keyboard-symbolic"]),
     ("mouse", &["input-mouse-symbolic", "input-mouse", "preferences-desktop-mouse"]),
@@ -137,6 +145,7 @@ const PLACE_FOLDERS: &[(&str, &[&str])] = &[
     ("code", &["folder-development"]),
     ("drive", &["drive-harddisk"]),
     ("trash", &["user-trash"]),
+    ("recent", &["folder-recent", "document-open-recent"]),
 ];
 
 /// Pixel size line icons are looked up at.
@@ -185,9 +194,10 @@ impl Icons {
 pub struct Assets;
 
 impl Assets {
-    /// Starts reading the icons. The first frame waits for them if needed.
+    /// Starts reading the icons. The first frame waits for the line icons if
+    /// needed, and the themes they didn't need are listed after them.
     pub fn system() -> Self {
-        std::thread::spawn(Icons::system);
+        std::thread::spawn(|| Icons::system().themes.list_all());
         Self
     }
 }
@@ -255,6 +265,31 @@ pub fn file_art(ty: &FileType, px: u32) -> SharedString {
     theme_path(px, &[ty.icon, &generic, "text-x-generic", "unknown"], None)
 }
 
+/// How many lengths a ring's arc has. Each one drawn stays in GPUI's atlas.
+const RING_STEPS: f32 = 180.;
+
+/// A 28 px ring for `gpui::svg()`, drawn clockwise from the top for `share`,
+/// from 0 to 1, of its circle.
+pub fn ring(share: f32) -> SharedString {
+    let steps = (share.clamp(0., 1.) * RING_STEPS).round().max(1.);
+    format!("ring/{steps}").into()
+}
+
+fn ring_svg(steps: f32) -> String {
+    const R: f32 = 12.5;
+    let share = steps / RING_STEPS;
+    let shape = if share >= 1. {
+        format!(r#"<circle cx="14" cy="14" r="{R}""#)
+    } else {
+        let (sin, cos) = (share * std::f32::consts::TAU).sin_cos();
+        let (x, y) = (14. + R * sin, 14. - R * cos);
+        let large = u8::from(share > 0.5);
+        format!(r#"<path d="M14 1.5A{R} {R} 0 {large} 1 {x:.2} {y:.2}""#)
+    };
+    let stroke = r##"fill="none" stroke="#000" stroke-width="2.2" stroke-linecap="round"/>"##;
+    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28">{shape} {stroke}</svg>"#)
+}
+
 fn theme_path(px: u32, names: &[&str], accent: Option<u32>) -> SharedString {
     let names = names.join(",");
     match accent {
@@ -276,6 +311,9 @@ impl AssetSource for Assets {
             }
             let bytes = Icons::system().line.get(key);
             return Ok(bytes.map(|b| Cow::Borrowed(b.as_slice())));
+        }
+        if let Some(steps) = path.strip_prefix("ring/") {
+            return Ok(Some(Cow::Owned(ring_svg(steps.parse()?).into_bytes())));
         }
         let Some((px, names)) = path.strip_prefix("theme/").and_then(|p| p.split_once('/')) else {
             return Ok(None);
@@ -336,6 +374,21 @@ mod tests {
         assert_eq!(path(Some(0x9b6bd6)), "theme/96/9b6bd6/folder");
         assert_eq!(path(Some(0x3daee9)), "theme/96/3daee9/folder");
         assert_eq!(path(None), "theme/96/folder");
+    }
+
+    #[test]
+    fn a_ring_runs_clockwise_from_the_top_for_its_share() {
+        let drawn = |share| {
+            let svg = Assets.load(&ring(share)).unwrap().unwrap();
+            String::from_utf8(svg.into_owned()).unwrap()
+        };
+        assert!(drawn(0.25).contains("M14 1.5A12.5 12.5 0 0 1 26.50 14.00"));
+        assert!(drawn(0.5).contains("M14 1.5A12.5 12.5 0 0 1 14.00 26.50"));
+        assert!(drawn(0.75).contains("M14 1.5A12.5 12.5 0 1 1 1.50 14.00"));
+        // An arc that ends where it starts draws nothing, so a full one is a circle.
+        assert!(drawn(1.).contains("<circle"));
+        assert!(drawn(0.999).contains("<circle"));
+        assert_eq!(drawn(0.001), drawn(1. / 180.));
     }
 
     /// Needs an installed icon theme; checks the window controls resolve.

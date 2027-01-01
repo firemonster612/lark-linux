@@ -1,3 +1,4 @@
+use super::blade_renderer::PipelineCache;
 use anyhow::Context as _;
 use blade_graphics as gpu;
 use std::sync::Arc;
@@ -6,6 +7,7 @@ use util::ResultExt;
 #[cfg_attr(target_os = "macos", derive(Clone))]
 pub struct BladeContext {
     pub(super) gpu: Arc<gpu::Context>,
+    pub(super) pipelines: Arc<PipelineCache>,
 }
 
 impl BladeContext {
@@ -32,7 +34,10 @@ impl BladeContext {
             }
             .map_err(|e| anyhow::anyhow!("{e:?}"))?,
         );
-        Ok(Self { gpu })
+        Ok(Self {
+            pipelines: Arc::new(PipelineCache::new(Arc::clone(&gpu))),
+            gpu,
+        })
     }
 }
 

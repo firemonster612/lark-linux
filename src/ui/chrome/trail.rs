@@ -19,15 +19,15 @@ use gpui::{
 use crate::browse::pane::Pick;
 use crate::browse::places::{self, Place};
 use crate::browse::settings::Tag;
-use crate::browse::tagged;
+use crate::browse::{recent, tagged};
 use crate::ui::browser::{trash_files, Browser};
 use crate::ui::editing::location_text;
 use crate::ui::menu::Crumb;
 use crate::ui::panes::PaneId;
 use crate::ui::theme;
-use crate::ui::widgets::tip;
+use crate::ui::widgets::tip_below;
 
-use super::keep_focus;
+use super::{keep_focus, SMALL_DOWN};
 
 const TEXT: Pixels = px(13.);
 const SEGMENT_INSET: f32 = 5.;
@@ -85,6 +85,7 @@ impl Browser {
         let active = self.is_active_pane();
         let trash = trash_files();
         let menu = self.crumb_menu_dir(id).map(Path::to_path_buf);
+        let edit_label = self.with_key("Edit path", "edit-location");
         let mut children = Vec::new();
         for (k, (s, focus)) in shown.into_iter().zip(handles).enumerate() {
             if k > 0 {
@@ -92,6 +93,8 @@ impl Browser {
                     div()
                         .flex_none()
                         .w(px(SEP_W))
+                        .relative()
+                        .top(px(SMALL_DOWN))
                         .opacity(0.55)
                         .text_color(t.fg2)
                         .text_center()
@@ -102,7 +105,7 @@ impl Browser {
             let current = k == last;
             let dir = s.segment.path.clone();
             let tip_text = if current {
-                "Edit Path (Ctrl+L)".to_string()
+                edit_label.clone()
             } else {
                 location_text(&dir, &trash)
             };
@@ -111,6 +114,8 @@ impl Browser {
                 Some("home")
             } else if dir == trash {
                 Some("trash")
+            } else if dir == recent::location() {
+                Some("recent")
             } else {
                 places::emblem(&dir, &self.favorites)
             };
@@ -124,8 +129,9 @@ impl Browser {
                 .border_2()
                 .border_color(transparent_black())
                 .whitespace_nowrap()
-                .focus(|d| d.border_color(t.accent))
+                .focus(|d| d.border_color(t.focus))
                 .hover(|d| d.bg(t.hover))
+                .active(|d| d.bg(t.pressed()))
                 .when(current, |d| {
                     d.ml(px(2.))
                         .pl(px(2.))
@@ -150,13 +156,15 @@ impl Browser {
                 })
                 .when(!current, |d| {
                     d.flex_none()
+                        .relative()
+                        .top(px(SMALL_DOWN))
                         .cursor_pointer()
                         .h(px(28.))
                         .px(px(3.))
                         .text_color(t.fg2)
                 })
                 .when(menu_open, |d| d.bg(t.hover))
-                .tooltip(tip(tip_text, t))
+                .tooltip(tip_below(tip_text, self.head_bottom, t))
                 .children(s.segment.tag.map(|tag| {
                     div()
                         .flex_none()
@@ -388,7 +396,7 @@ impl Browser {
     }
 
     /// A click on the current folder or empty trail, or the menu's Edit
-    /// Path: edits the pane's location.
+    /// path: edits the pane's location.
     fn edit_trail(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         self.activate_pane(pane, window, cx);
         self.begin_location(cx);

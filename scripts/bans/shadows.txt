@@ -4,9 +4,6 @@ src/ui/surface.rs  # the shared shadows
 # Baseline: bespoke shadows that predate the ban. Only remove lines; moving
 # one to surface.rs or an existing shadow needs a look in the native window.
 src/ui/chrome.rs             # the soft drop under the field's focus halo
-src/ui/preferences.rs        # the Settings switch knob
 src/ui/preview/document.rs   # the drop under PDF pages
-src/ui/preview/document/toolbar.rs  # the document toolbar floating over pages
 src/ui/tray.rs               # a held photo's card
 src/ui/widgets.rs            # a thumbnail's edge, the same in both themes
-src/ui/widgets/controls.rs   # the dialog switch knob

@@ -1,7 +1,7 @@
 //! A row in a list of places to go: the places column and the Settings
 //! sections. A glyph and a name, 36px high, on a raised paper chip in weight
 //! 650 when current. Hover tints every row, the chip included: the tint mixes
-//! into its paper, which must stay opaque over its own shadow. The 2px border
+//! into its paper, which must stay opaque over its own shadow. A held row is darker. The 2px border
 //! stays clear until the keyboard focuses the row or files are dragged over
 //! it, so neither moves the content.
 //!
@@ -26,12 +26,9 @@ const GLYPH: f32 = 16.;
 
 /// The row's frame: focus, hover and the current row's chip.
 pub(in crate::ui) fn nav_row(id: impl Into<ElementId>, on: bool, t: &Theme) -> Stateful<Div> {
-    let accent = t.accent;
-    let hover = if on {
-        t.window_bg.blend(t.hover)
-    } else {
-        t.hover
-    };
+    let ring = t.focus;
+    let over = |tint: Hsla| if on { t.window_bg.blend(tint) } else { tint };
+    let (hover, pressed) = (over(t.hover), over(t.pressed()));
     div()
         .id(id.into())
         .focusable()
@@ -53,7 +50,8 @@ pub(in crate::ui) fn nav_row(id: impl Into<ElementId>, on: bool, t: &Theme) -> S
                 .font_weight(STRONG)
         })
         .hover(move |s| s.bg(hover))
-        .focus(move |s| s.border_color(accent))
+        .active(move |s| s.bg(pressed))
+        .focus(move |s| s.border_color(ring))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
 }
 

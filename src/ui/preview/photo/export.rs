@@ -3,11 +3,12 @@
 //! Callers run decoding, rendering and saving off the GPUI thread.
 
 use std::fs;
-use std::io::{self, BufWriter, Write};
+use std::hash::{DefaultHasher, Hasher};
+use std::io::{self, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
 use image::codecs::png::PngEncoder;
-use image::{ImageDecoder, ImageEncoder, ImageReader, Limits, Rgba, RgbaImage};
+use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader, Limits, Rgba, RgbaImage};
 use tiny_skia::{
     FillRule, FilterQuality, LineCap, LineJoin, Paint, PathBuilder, Pattern, Pixmap, PixmapPaint,
     SpreadMode, Stroke, Transform,
@@ -24,14 +25,40 @@ const MAX_SIDE: u32 = 16_384;
 /// four bytes per pixel.
 const MAX_PIXELS: u64 = 64 << 20;
 
-/// Decodes `path` upright, refusing files and images past the bounds above.
-pub fn load(path: &Path) -> Result<RgbaImage, String> {
-    let size = fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if size > MAX_FILE_BYTES {
+/// A hash of a photo's bytes. Its time and size can stay the same through an
+/// edit, and a mark saved over other pixels could miss what it hides.
+pub type Version = u64;
+
+/// A photo's bytes, not decoded yet.
+pub struct Source {
+    bytes: Vec<u8>,
+    pub version: Version,
+}
+
+/// Reads `path`, refusing one that is too large or, with `expected`, no longer
+/// the photo that was read before.
+pub fn read(path: &Path, expected: Option<Version>) -> Result<Source, String> {
+    let file = lark::media::open_regular(path).map_err(|_| "Can't read this image")?;
+    if file.metadata().map_err(|e| e.to_string())?.len() > MAX_FILE_BYTES {
         return Err(format!("The file is over {}", format::size(MAX_FILE_BYTES)));
     }
-    let mut reader = ImageReader::open(path)
-        .and_then(|r| r.with_guessed_format())
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let mut hasher = DefaultHasher::new();
+    hasher.write(&bytes);
+    let version = hasher.finish();
+    if expected.is_some_and(|expected| expected != version) {
+        return Err("The photo changed on disk".into());
+    }
+    Ok(Source { bytes, version })
+}
+
+/// Decodes a photo upright, refusing one past the bounds above.
+pub fn decode(source: &Source) -> Result<DynamicImage, String> {
+    let mut reader = ImageReader::new(Cursor::new(&source.bytes))
+        .with_guessed_format()
         .map_err(|e| e.to_string())?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
@@ -44,9 +71,9 @@ pub fn load(path: &Path) -> Result<RgbaImage, String> {
         return Err(format!("{w} × {h} is over {} megapixels", MAX_PIXELS >> 20));
     }
     let orientation = decoder.orientation().map_err(unreadable)?;
-    let mut image = image::DynamicImage::from_decoder(decoder).map_err(unreadable)?;
+    let mut image = DynamicImage::from_decoder(decoder).map_err(unreadable)?;
     image.apply_orientation(orientation);
-    Ok(image.into_rgba8())
+    Ok(image)
 }
 
 fn unreadable(e: image::ImageError) -> String {
@@ -58,6 +85,25 @@ fn unreadable(e: image::ImageError) -> String {
 
 /// Shown in a magnifier where it reaches past the image.
 const OUTSIDE: Rgba<u8> = Rgba([0x2a, 0x2d, 0x33, 0xff]);
+
+/// The redactions a magnifier can show, in drawing order.
+pub fn redactions_in(
+    redactions: &[Redaction],
+    center: Pt,
+    radius: f32,
+    zoom: f32,
+) -> Vec<Redaction> {
+    let reach = radius / zoom;
+    // Include the neighboring pixels used by bilinear sampling.
+    let overlaps = |range: &std::ops::Range<i32>, at: f32| {
+        range.start as f32 <= at + reach + 1. && range.end as f32 >= at - reach - 1.
+    };
+    redactions
+        .iter()
+        .filter(|r| overlaps(&r.x, center.x) && overlaps(&r.y, center.y))
+        .cloned()
+        .collect()
+}
 
 /// The magnifier's content as a `size`-pixel square: the source within
 /// `radius / zoom` of `center`, sampled bilinearly after applying all
@@ -72,18 +118,11 @@ pub fn lens_pixels(
 ) -> RgbaImage {
     let reach = radius / zoom;
     let step = 2. * reach / size as f32;
-    // Include the neighboring pixels used by bilinear sampling.
-    let overlaps = |range: &std::ops::Range<i32>, at: f32| {
-        range.start as f32 <= at + reach + 1. && range.end as f32 >= at - reach - 1.
-    };
-    let nearby: Vec<_> = redactions
-        .iter()
-        .rev()
-        .filter(|r| overlaps(&r.x, center.x) && overlaps(&r.y, center.y))
-        .collect();
+    let nearby = redactions_in(redactions, center, radius, zoom);
     let pixel = |x: u32, y: u32| {
         nearby
             .iter()
+            .rev()
             .find(|r| r.x.contains(&(x as i32)) && r.y.contains(&(y as i32)))
             .map_or_else(
                 || *src.get_pixel(x, y),
@@ -422,6 +461,39 @@ mod tests {
     }
 
     #[test]
+    fn a_lens_near_a_redaction_never_leaves_it_out() {
+        let src = RgbaImage::from_fn(80, 80, |x, y| Rgba([x as u8, y as u8, 0, 255]));
+        let all: Vec<_> = [(20., 24.), (50., 30.)]
+            .map(|(a, b)| Mark {
+                shape: Shape::Redact(Pt::new(a, a), Pt::new(b, b + 9.)),
+                color: RED,
+                width: 2.,
+            })
+            .iter()
+            .filter_map(Mark::redaction)
+            .collect();
+        let mut left_out = 0;
+        for at in (0..320).map(|i| i as f32 / 4.) {
+            let center = Pt::new(at, 31.);
+            let seen = redactions_in(&all, center, 12., 2.);
+            left_out += all.len() - seen.len();
+            let lens = |r: &[Redaction]| lens_pixels(&src, r, center, 12., 2., 24);
+            let truth = RgbaImage::from_fn(80, 80, |x, y| {
+                let hides = |r: &&Redaction| r.x.contains(&(x as i32)) && r.y.contains(&(y as i32));
+                match all.iter().rev().find(hides) {
+                    Some(_) => Rgba([255, 0, 0, 255]),
+                    None => *src.get_pixel(x, y),
+                }
+            });
+            assert!(
+                lens(&seen) == lens_pixels(&truth, &[], center, 12., 2., 24),
+                "{at}"
+            );
+        }
+        assert!(left_out > 0, "far redactions stay out of the key");
+    }
+
+    #[test]
     fn lens_zoom_sets_its_reach_and_past_the_edge_is_flat_gray() {
         let src = halves();
         // At 2x a 20 px radius reaches 10 px: x 185..205, past the right edge.
@@ -486,7 +558,7 @@ mod tests {
             1.,
         )
         .unwrap();
-        let drawn = render(&load(&source).unwrap(), &[mark]).unwrap();
+        let drawn = render(&load(&source).unwrap().into_rgba8(), &[mark]).unwrap();
         let first = save_copy(&source, &drawn).unwrap();
         let second = save_copy(&source, &drawn).unwrap();
 
@@ -512,11 +584,49 @@ mod tests {
         assert_ne!(reread, halves());
     }
 
+    fn load(path: &Path) -> Result<DynamicImage, String> {
+        decode(&read(path, None)?)
+    }
+
+    /// `exiftool -P` edits a photo in place and puts its time back.
+    #[test]
+    fn a_changed_photo_is_refused_even_with_its_length_and_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        fs::write(&path, "first!").unwrap();
+        let shown = read(&path, None).unwrap().version;
+        let time = fs::metadata(&path).unwrap().modified().unwrap();
+        let set_time = || {
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+
+        fs::write(&path, "second").unwrap();
+        set_time();
+        assert_eq!(
+            read(&path, Some(shown)).err().unwrap(),
+            "The photo changed on disk"
+        );
+        fs::write(&path, "first!").unwrap();
+        assert!(read(&path, Some(shown)).is_ok());
+    }
+
     #[test]
     fn load_reports_broken_files() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("broken.png");
         fs::write(&path, b"\x89PNG\r\n\x1a\nnot really").unwrap();
-        assert!(load(&path).unwrap_err().starts_with("Can't read"));
+        assert!(load(&path).err().unwrap().starts_with("Can't read"));
+    }
+
+    #[test]
+    fn load_refuses_a_fifo_without_waiting_for_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pipe.png");
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(load(&path).is_err()));
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
     }
 }

@@ -8,57 +8,33 @@ mod plan;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, ClipboardItem, Context, KeyDownEvent, MouseButton,
-    MouseDownEvent, SharedString, Window,
+    div, prelude::*, px, uniform_list, AnyElement, Context, ScrollStrategy,
+    UniformListScrollHandle, Window,
 };
 
 use super::browser::Browser;
-use super::text_field::{FieldKey, TextField};
+use super::editing::stem_len;
+use super::text_field::TextField;
 use super::theme::Theme;
 use super::widgets::controls as ui;
-use super::widgets::dialog::{self, Modal};
+use super::widgets::dialog::{self, text_box, Dialog, Modal, Sheet, TextBox};
 use super::widgets::{body_text, line_icon};
 use plan::{Failed, Item, Move, Outcome, Row, Rule};
 
-const SHEET_W: f32 = 560.;
-/// Preview rows drawn at most; the rest are counted below the list.
-const MAX_ROWS: usize = 500;
+/// A preview row's height, and its height while any name is blocked and the
+/// reason takes a second line.
+const ROW_H: f32 = 29.;
+const BLOCKED_ROW_H: f32 = 48.;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Replace,
     Number,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Field {
-    Find,
-    With,
-    Template,
-    Start,
-}
-
-impl Field {
-    fn of(mode: Mode) -> [Field; 2] {
-        match mode {
-            Mode::Replace => [Field::Find, Field::With],
-            Mode::Number => [Field::Template, Field::Start],
-        }
-    }
-
-    /// Finds this field in the browser, for `TextField::render`.
-    fn getter(self) -> fn(&mut Browser) -> Option<&mut TextField> {
-        match self {
-            Field::Find => |b| b.batch.as_mut().map(|x| &mut x.find),
-            Field::With => |b| b.batch.as_mut().map(|x| &mut x.with),
-            Field::Template => |b| b.batch.as_mut().map(|x| &mut x.template),
-            Field::Start => |b| b.batch.as_mut().map(|x| &mut x.start),
-        }
-    }
 }
 
 pub(super) struct BatchRename {
@@ -68,7 +44,10 @@ pub(super) struct BatchRename {
     with: TextField,
     template: TextField,
     start: TextField,
-    active: Field,
+    preview: Result<Preview, String>,
+    /// The blocked name the list last went to.
+    shown_problem: Option<usize>,
+    list: UniformListScrollHandle,
     pub(super) modal: Modal,
     /// Names on disk in each item's folder, once read.
     taken: Option<HashMap<PathBuf, HashSet<OsString>>>,
@@ -81,17 +60,119 @@ pub(super) struct BatchRename {
     error: Option<String>,
 }
 
-impl BatchRename {
-    fn field(&mut self, f: Field) -> &mut TextField {
-        match f {
-            Field::Find => &mut self.find,
-            Field::With => &mut self.with,
-            Field::Template => &mut self.template,
-            Field::Start => &mut self.start,
+/// Every item's new name, kept between frames. `BatchRename::refresh` makes
+/// it again when the items, the rule or the names on disk change.
+#[derive(Default)]
+struct Preview {
+    rows: Vec<Row>,
+    changing: usize,
+    blocked: usize,
+}
+
+impl Preview {
+    /// The first blocked name after row `after`, going round at the end.
+    fn problem_after(&self, after: Option<usize>) -> Option<usize> {
+        let blocked = |range: Range<usize>| {
+            range
+                .into_iter()
+                .find(|&ix| self.rows[ix].problem.is_some())
+        };
+        let from = after.map_or(0, |ix| ix + 1).min(self.rows.len());
+        blocked(from..self.rows.len()).or_else(|| blocked(0..from))
+    }
+}
+
+impl Dialog for BatchRename {
+    const NAME: &'static str = "BatchRename";
+    const WIDTH: f32 = dialog::WIDE;
+
+    fn modal(b: &mut Browser) -> Option<&mut Modal> {
+        b.batch.as_mut().map(|b| &mut b.modal)
+    }
+
+    fn text(b: &mut Browser, ix: usize) -> Option<&mut TextField> {
+        let batch = b.batch.as_mut()?;
+        Some(match (batch.mode, ix) {
+            (Mode::Replace, 0) => &mut batch.find,
+            (Mode::Replace, _) => &mut batch.with,
+            (Mode::Number, 0) => &mut batch.template,
+            (Mode::Number, _) => &mut batch.start,
+        })
+    }
+
+    fn edited(b: &mut Browser, _: usize, _: &mut Context<Browser>) {
+        if let Some(batch) = &mut b.batch {
+            batch.refresh();
         }
     }
 
-    /// Every item's new name, or why the rule itself can't be used.
+    fn submit(b: &mut Browser, _: &mut Window, cx: &mut Context<Browser>) {
+        b.apply_batch(cx);
+    }
+
+    fn close(b: &mut Browser, _: &mut Window, cx: &mut Context<Browser>) {
+        b.close_batch(cx);
+    }
+}
+
+impl BatchRename {
+    /// Works out every item's new name, or why the rule itself can't be used,
+    /// and brings the first blocked name into view.
+    fn refresh(&mut self) {
+        self.work_out();
+        self.shown_problem = None;
+        self.show_next_problem();
+    }
+
+    /// Scrolls the list to the next blocked name.
+    fn show_next_problem(&mut self) {
+        let Ok(preview) = &self.preview else {
+            return;
+        };
+        self.shown_problem = preview.problem_after(self.shown_problem);
+        if let Some(ix) = self.shown_problem {
+            self.list.scroll_to_item(ix, ScrollStrategy::Center);
+        }
+    }
+
+    fn work_out(&mut self) {
+        self.preview = self.rows().map(|rows| Preview {
+            changing: self
+                .items
+                .iter()
+                .zip(&rows)
+                .filter(|(item, row)| row.changes(item))
+                .count(),
+            blocked: rows.iter().filter(|row| row.problem.is_some()).count(),
+            rows,
+        });
+    }
+
+    /// Why Rename is unavailable, or `None` when it can run.
+    fn obstacle(&self) -> Option<String> {
+        if self.running.is_some() {
+            return Some("Renaming…".into());
+        }
+        if self.taken.is_none() {
+            return Some("Checking names…".into());
+        }
+        match &self.preview {
+            Err(why) => Some(why.clone()),
+            Ok(Preview { blocked, rows, .. }) if *blocked > 0 => {
+                let row = self.shown_problem.and_then(|ix| rows.get(ix));
+                let why = row.and_then(|row| row.problem.as_ref().map(|why| (&row.to, why)));
+                let first = why.map(|(to, why)| format!("\"{to}\": {why}"));
+                Some(match (first, blocked) {
+                    (Some(first), 1) => first,
+                    (Some(first), n) => format!("{first}. {n} names can't be used."),
+                    (None, n) => format!("{n} names can't be used"),
+                })
+            }
+            Ok(Preview { changing: 0, .. }) => Some("No names change".into()),
+            Ok(_) => None,
+        }
+    }
+
     fn rows(&self) -> Result<Vec<Row>, String> {
         let rule = match self.mode {
             Mode::Replace => Rule::Replace {
@@ -116,37 +197,23 @@ impl BatchRename {
         ))
     }
 
-    /// The renames to run, or why Rename is unavailable.
-    fn moves(&self) -> Result<Vec<Move>, String> {
-        if self.running.is_some() {
-            return Err("Renaming…".into());
+    /// The renames to run, or `None` while Rename is unavailable.
+    fn moves(&self) -> Option<Vec<Move>> {
+        let preview = self.preview.as_ref().ok()?;
+        if self.obstacle().is_some() {
+            return None;
         }
-        if self.taken.is_none() {
-            return Err("Checking names…".into());
-        }
-        let rows = self.rows()?;
-        let blocked = rows.iter().filter(|r| r.problem.is_some()).count();
-        if blocked > 0 {
-            return Err(match blocked {
-                1 => "1 name can't be used".into(),
-                n => format!("{n} names can't be used"),
-            });
-        }
-        let moves: Vec<_> = self
+        let moves = self
             .items
             .iter()
-            .zip(rows)
+            .zip(&preview.rows)
             .filter(|(item, row)| row.changes(item))
             .map(|(item, row)| Move {
                 path: item.path.clone(),
                 identity: item.identity,
-                name: row.to,
-            })
-            .collect();
-        if moves.is_empty() {
-            return Err("No names change".into());
-        }
-        Ok(moves)
+                name: row.to.clone(),
+            });
+        Some(moves.collect())
     }
 }
 
@@ -175,14 +242,12 @@ impl Browser {
                 identity: None,
             })
             .collect();
-        let stem = items[0].name();
-        let stem = match stem.rfind('.') {
-            Some(dot) if dot > 0 && !items[0].is_dir => stem[..dot].to_string(),
-            _ => stem,
-        };
+        let mut stem = items[0].name();
+        stem.truncate(stem_len(&stem, items[0].is_dir));
         let fallback = self.files_focus.clone();
         let previous = self.batch.as_mut().map(|b| &mut b.modal);
-        let modal = Modal::open(previous, &fallback, window, cx);
+        let mut modal = Modal::open(previous, &fallback, window, cx);
+        modal.focus_first();
         self.preview.open = false;
         self.menu = None;
         self.edit = None;
@@ -193,7 +258,9 @@ impl Browser {
             with: TextField::default(),
             template: TextField::at_end(format!("{stem} #")),
             start: TextField::at_end("1".into()),
-            active: Field::Find,
+            preview: Ok(Preview::default()),
+            shown_problem: None,
+            list: UniformListScrollHandle::new(),
             modal,
             taken: None,
             reading: Rc::new(()),
@@ -222,6 +289,7 @@ impl Browser {
             false => Vec::new(),
         };
         batch.taken = None;
+        batch.refresh();
         batch.reading = Rc::new(());
         let reading = batch.reading.clone();
         self.run(
@@ -239,6 +307,7 @@ impl Browser {
                         item.identity = identity;
                     }
                     batch.taken = Some(taken);
+                    batch.refresh();
                     cx.notify();
                 }
             },
@@ -253,11 +322,10 @@ impl Browser {
         }
     }
 
-    fn set_batch_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_batch_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         if let Some(batch) = self.batch.as_mut() {
             batch.mode = mode;
-            batch.active = Field::of(mode)[0];
-            window.focus(&batch.modal.focus);
+            batch.refresh();
             cx.notify();
         }
     }
@@ -266,7 +334,7 @@ impl Browser {
         let Some(batch) = self.batch.as_mut() else {
             return;
         };
-        let Ok(moves) = batch.moves() else {
+        let Some(moves) = batch.moves() else {
             return;
         };
         let run = Rc::new(());
@@ -360,32 +428,6 @@ impl Browser {
         cx.notify();
     }
 
-    fn batch_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(batch) = self.batch.as_mut() else {
-            return;
-        };
-        cx.stop_propagation();
-        let key = &event.keystroke;
-        if key.key == "tab" {
-            let [a, b] = Field::of(batch.mode);
-            batch.active = if batch.active == a { b } else { a };
-            batch.field(batch.active).select_all();
-            return cx.notify();
-        }
-        let paste = || cx.read_from_clipboard().and_then(|c| c.text());
-        let active = batch.active;
-        match batch.field(active).key(key, paste) {
-            FieldKey::Changed => cx.notify(),
-            FieldKey::Copied(text) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                cx.notify();
-            }
-            FieldKey::Submit => self.apply_batch(cx),
-            FieldKey::Cancel => self.close_batch(cx),
-            FieldKey::Ignored => {}
-        }
-    }
-
     pub(super) fn render_batch(
         &mut self,
         window: &mut Window,
@@ -397,176 +439,103 @@ impl Browser {
         };
         let batch = self.batch.as_ref()?;
         let t = &self.theme;
-        let focused = batch.modal.focus.is_focused(window);
-        let list_h = (f32::from(window.viewport_size().height) - 360.).clamp(96., 320.);
+        let list_h = (f32::from(window.viewport_size().height) - 420.).clamp(96., 320.);
 
-        let rows = batch.rows();
-        let moves = batch.moves();
-        let changing = rows.as_ref().map_or(0, |rows| {
-            batch
-                .items
-                .iter()
-                .zip(rows)
-                .filter(|(i, r)| r.changes(i))
-                .count()
-        });
-        let status: SharedString = match (&batch.error, &moves) {
-            (Some(error), _) => error.clone().into(),
-            (None, Err(why)) => why.clone().into(),
-            (None, Ok(_)) => match changing {
-                1 => "1 name changes".into(),
-                n => format!("{n} names change").into(),
-            },
+        let (count, changing, blocked) = match &batch.preview {
+            Ok(preview) => (preview.rows.len(), preview.changing, preview.blocked),
+            Err(_) => (0, 0, 0),
         };
-        let blocked = rows
-            .as_ref()
-            .map_or(true, |rows| rows.iter().any(|r| r.problem.is_some()));
-        let status_is_error = batch.error.is_some() || blocked;
-        let can_apply = moves.is_ok();
+        let row_h = if blocked > 0 { BLOCKED_ROW_H } else { ROW_H };
+        let obstacle = batch.obstacle();
+        let failed = batch.error.is_some() || blocked > 0 || batch.preview.is_err();
+        let status = match (batch.error.clone().or(obstacle.clone()), changing) {
+            (Some(why), _) => why,
+            (None, 1) => "1 name changes".into(),
+            (None, n) => format!("{n} names change"),
+        };
 
-        let modes =
-            ui::segments(t)
-                .child(
-                    ui::segment(
-                        "Find and replace",
-                        "Find and replace",
-                        batch.mode == Mode::Replace,
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.set_batch_mode(Mode::Replace, window, cx)
-                    })),
-                )
-                .child(
-                    ui::segment("Numbered", "Numbered", batch.mode == Mode::Number, t).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.set_batch_mode(Mode::Number, window, cx)
-                        }),
-                    ),
-                );
-
-        let [a, b] = Field::of(batch.mode);
-        let fields = div()
-            .flex()
-            .gap(px(12.))
-            .pt(px(16.))
-            .child(self.batch_field(a, focused, cx).flex_1())
-            .child(self.batch_field(b, focused, cx).map(|d| match b {
-                Field::Start => d.w(px(96.)),
-                _ => d.flex_1(),
-            }));
+        let modes = ui::segments(
+            "batch-mode",
+            [
+                (Mode::Replace, "Find and replace"),
+                (Mode::Number, "Numbered"),
+            ],
+            batch.mode,
+            cx.listener(|this, mode: &Mode, _, cx| this.set_batch_mode(*mode, cx)),
+            t,
+        );
+        let mut field = |ix, label, field, placeholder, invalid| {
+            let look = TextBox {
+                placeholder,
+                invalid,
+                ..TextBox::default()
+            };
+            let input = text_box::<BatchRename>(ix, field, look, &batch.modal, window, cx, t);
+            ui::row(label, input, t)
+        };
+        let fields = match batch.mode {
+            Mode::Replace => [
+                field(0, "Find", &batch.find, "Text to replace", false),
+                field(1, "Replace with", &batch.with, "Nothing", false),
+            ],
+            Mode::Number => [
+                field(0, "Name", &batch.template, "Photo ###", false),
+                field(1, "Start at", &batch.start, "1", batch.preview.is_err()),
+            ],
+        };
         let hint = (batch.mode == Mode::Number).then(|| {
-            ui::note(
+            ui::under(ui::note(
                 "# marks the number. ### pads it to three digits. Files keep their extension.",
                 t,
-            )
-            .pt(px(6.))
+            ))
         });
 
-        let preview = match &rows {
-            Ok(rows) => preview_rows(&batch.items, rows, t),
-            Err(_) => Vec::new(),
-        };
-        let hidden = batch.items.len().saturating_sub(MAX_ROWS);
-        let list = div()
-            .id("batch-preview")
-            .flex()
-            .flex_col()
-            .size_full()
-            .py(px(6.))
-            .children(preview)
-            .when(hidden > 0, |d| {
-                d.child(
-                    ui::note(format!("{hidden} more not shown"), t)
-                        .px(px(12.))
-                        .py(px(6.)),
-                )
+        let list = uniform_list(
+            "batch-preview",
+            count,
+            cx.processor(move |this, range: Range<usize>, _, _| {
+                let t = &this.theme;
+                range
+                    .filter_map(|ix| {
+                        let batch = this.batch.as_ref()?;
+                        let row = batch.preview.as_ref().ok()?.rows.get(ix)?;
+                        Some(preview_row(ix, batch.items.get(ix)?, row, t).h(px(row_h)))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .size_full()
+        .py(px(6.));
+        let list = ui::well(list_h, t).child(super::scroll::list(list, Some(&batch.list), t.fg));
+
+        let next = (blocked > 1).then(|| {
+            ui::button("batch-next", "Next problem", false, true, t).on_click(cx.listener(
+                |this, _, _, cx| {
+                    if let Some(batch) = &mut this.batch {
+                        batch.show_next_problem();
+                        cx.notify();
+                    }
+                },
+            ))
+        });
+        let cancel = ui::button("batch-cancel", "Cancel", false, true, t)
+            .on_click(cx.listener(|this, _, _, cx| this.close_batch(cx)));
+        let ready = obstacle.is_none();
+        let apply = ui::button("batch-apply", "Rename", true, ready, t)
+            .why(obstacle.unwrap_or_default(), t)
+            .when(ready, |d| {
+                d.on_click(cx.listener(|this, _, _, cx| this.apply_batch(cx)))
             });
-        let list = div()
-            .h(px(list_h))
-            .mt(px(16.))
-            .rounded(px(6.))
-            .bg(t.paper_low)
-            .overflow_hidden()
-            .child(super::scroll::vertical(list, None, t.fg));
-
-        let sheet = div()
-            .id("batch")
-            .key_context("BatchRename")
-            .track_focus(&batch.modal.focus)
-            .flex()
-            .flex_col()
-            .on_key_down(cx.listener(Self::batch_key))
-            .child(dialog::title(
-                format!("Rename {} items", batch.items.len()),
-                t,
-            ))
-            .child(dialog::body(
-                div()
-                    .id("batch-body")
-                    .child(div().flex().child(modes))
-                    .child(fields)
-                    .children(hint)
-                    .child(list),
-                None,
-                t,
-            ))
-            .child(dialog::actions(
-                Some(dialog::status(status, status_is_error, t)),
-                [
-                    ui::button("batch-cancel", "Cancel", false, true, t)
-                        .on_click(cx.listener(|this, _, _, cx| this.close_batch(cx))),
-                    ui::button("batch-apply", "Rename", true, can_apply, t).when(can_apply, |d| {
-                        d.on_click(cx.listener(|this, _, _, cx| this.apply_batch(cx)))
-                    }),
-                ],
-            ));
-
-        Some(dialog::frame(
-            &batch.modal,
-            p,
-            SHEET_W,
-            sheet,
-            cx.listener(|this, _, _, cx| this.close_batch(cx)),
-            window,
-            t,
-        ))
-    }
-
-    /// A labeled text field of the dialog. Clicking it makes it the one that
-    /// takes keys.
-    fn batch_field(&self, f: Field, focused: bool, cx: &mut Context<Self>) -> gpui::Div {
-        let t = &self.theme;
-        let batch = self.batch.as_ref().expect("batch dialog is open");
-        let (label, placeholder, field) = match f {
-            Field::Find => ("Find", "Text to replace", &batch.find),
-            Field::With => ("Replace with", "Nothing", &batch.with),
-            Field::Template => ("Name", "Photo ###", &batch.template),
-            Field::Start => ("Start at", "1", &batch.start),
-        };
-        let active = batch.active == f;
-        let input = ui::input(label, active && focused, false, t)
-            .child(field.render(t, active && focused, placeholder, cx, f.getter()))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    let Some(batch) = this.batch.as_mut() else {
-                        return;
-                    };
-                    batch.active = f;
-                    let (x, shift) = (event.position.x, event.modifiers.shift);
-                    batch.field(f).mouse_down(x, event.click_count, shift);
-                    window.focus(&batch.modal.focus);
-                    cx.notify();
-                }),
-            );
-        div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .child(ui::field_label(label, t))
-            .child(input)
+        let title = dialog::title(format!("Rename {} items", batch.items.len()), t);
+        let sheet = Sheet::new(title)
+            .row(ui::row("Rename by", div().flex().child(modes), t))
+            .rows(fields)
+            .rows(hint)
+            .row(list)
+            .status(status, failed, t)
+            .buttons(next)
+            .buttons([cancel, apply]);
+        Some(sheet.show::<BatchRename>(&batch.modal, p, window, cx, t))
     }
 }
 
@@ -579,9 +548,9 @@ fn failure_text(failed: &[Failed]) -> String {
     }
 }
 
-/// Old and new name per item, the new one in pencil when unchanged and in
+/// An item's old and new name, the new one in pencil when unchanged and in
 /// the error color with the reason when blocked.
-fn preview_rows(items: &[Item], rows: &[Row], t: &Theme) -> Vec<AnyElement> {
+fn preview_row(ix: usize, item: &Item, row: &Row, t: &Theme) -> gpui::Div {
     let one_line = || {
         div()
             .min_w_0()
@@ -589,48 +558,64 @@ fn preview_rows(items: &[Item], rows: &[Row], t: &Theme) -> Vec<AnyElement> {
             .whitespace_nowrap()
             .overflow_hidden()
     };
-    items
-        .iter()
-        .zip(rows)
-        .take(MAX_ROWS)
-        .enumerate()
-        .map(|(i, (item, row))| {
-            let changes = row.changes(item);
-            // A block, not a flex column: a column measures the name at
-            // no width and cuts it to an ellipsis.
-            let to = div()
-                .flex_1()
-                .min_w_0()
-                .child(
-                    one_line()
-                        .text_color(match (&row.problem, changes) {
-                            (Some(_), _) => t.error,
-                            (None, true) => t.fg,
-                            (None, false) => t.fg2,
-                        })
-                        .child(body_text(("new-name", i), row.to.clone(), t)),
-                )
-                .children(row.problem.clone().map(|p| {
-                    div()
-                        .text_size(px(12.))
-                        .text_color(t.error)
-                        .child(body_text(("problem", i), p, t))
-                }));
+    let changes = row.changes(item);
+    // A block, not a flex column: a column measures the name at
+    // no width and cuts it to an ellipsis.
+    let to = div()
+        .flex_1()
+        .min_w_0()
+        .child(
+            one_line()
+                .text_color(match (&row.problem, changes) {
+                    (Some(_), _) => t.error,
+                    (None, true) => t.fg,
+                    (None, false) => t.fg2,
+                })
+                .child(body_text(("new-name", ix), row.to.clone(), t)),
+        )
+        .children(row.problem.clone().map(|problem| {
             div()
-                .flex()
-                .items_start()
-                .gap(px(8.))
-                .px(px(12.))
-                .py(px(4.))
-                .text_size(px(13.))
-                .child(one_line().flex_1().text_color(t.fg2).child(body_text(
-                    ("old-name", i),
-                    item.name(),
-                    t,
-                )))
-                .child(line_icon("forward", 14., t.fg2).mt(px(2.)))
-                .child(to)
-                .into_any_element()
-        })
-        .collect()
+                .text_size(px(12.))
+                .text_color(t.error)
+                .child(one_line().child(body_text(("problem", ix), problem, t)))
+        }));
+    div()
+        .flex()
+        .w_full()
+        .items_start()
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(4.))
+        .text_size(px(13.))
+        .child(one_line().flex_1().text_color(t.fg2).child(body_text(
+            ("old-name", ix),
+            item.name(),
+            t,
+        )))
+        .child(line_icon("forward", 14., t.fg2).mt(px(2.)))
+        .child(to)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_blocked_name_is_reached_in_turn() {
+        let row = |problem: bool| Row {
+            to: "a".into(),
+            problem: problem.then(|| "Another item gets this name".into()),
+        };
+        let mut rows: Vec<Row> = (0..10_000).map(|_| row(false)).collect();
+        rows[4_000] = row(true);
+        rows[9_999] = row(true);
+        let preview = Preview {
+            rows,
+            ..Preview::default()
+        };
+        assert_eq!(preview.problem_after(None), Some(4_000));
+        assert_eq!(preview.problem_after(Some(4_000)), Some(9_999));
+        assert_eq!(preview.problem_after(Some(9_999)), Some(4_000));
+        assert_eq!(Preview::default().problem_after(None), None);
+    }
 }

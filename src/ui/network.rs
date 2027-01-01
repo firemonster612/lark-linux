@@ -6,7 +6,7 @@
 //! own file (see `saved`).
 
 mod address;
-mod desktop;
+pub(super) mod desktop;
 mod saved;
 
 use std::collections::{HashMap, HashSet};
@@ -14,18 +14,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, KeyDownEvent, MouseButton,
-    MouseDownEvent, SharedString, Window,
+    div, prelude::*, px, AnyElement, Context, MouseButton, MouseDownEvent, SharedString, Window,
 };
 
 use crate::browse::pane::Pick;
 use crate::browse::places::{self, Place};
 
 use super::browser::Browser;
-use super::text_field::{FieldKey, TextField};
-use super::widgets::controls::{self as ui, Check};
-use super::widgets::dialog::{self, Modal};
-use super::widgets::{body_text, line_icon, tip};
+use super::text_field::TextField;
+use super::widgets::controls as ui;
+use super::widgets::dialog::{self, text_box, Modal, Sheet, TextBox};
+use super::widgets::{line_icon, tip};
 pub(super) use address::Address;
 use address::Protocol;
 use desktop::{Backend, Found, Mount};
@@ -55,6 +54,40 @@ struct Dialog {
     keep: bool,
     error: Option<String>,
     found: Discovery,
+}
+
+impl dialog::Dialog for Dialog {
+    const NAME: &'static str = "NetworkDialog";
+    const WIDTH: f32 = dialog::FORM;
+
+    fn modal(b: &mut Browser) -> Option<&mut Modal> {
+        b.network.dialog.as_mut().map(|d| &mut d.modal)
+    }
+
+    fn text(b: &mut Browser, _: usize) -> Option<&mut TextField> {
+        b.network.dialog.as_mut().map(|d| &mut d.field)
+    }
+
+    fn edited(b: &mut Browser, _: usize, _: &mut Context<Browser>) {
+        let Some(d) = &mut b.network.dialog else {
+            return;
+        };
+        d.error = None;
+        // A typed scheme picks its protocol.
+        if d.field.text().contains("://") {
+            if let Ok(a) = Address::parse(d.field.text(), d.protocol) {
+                d.protocol = a.protocol();
+            }
+        }
+    }
+
+    fn submit(b: &mut Browser, _: &mut Window, cx: &mut Context<Browser>) {
+        b.submit_network_dialog(cx);
+    }
+
+    fn close(b: &mut Browser, _: &mut Window, cx: &mut Context<Browser>) {
+        b.close_network_dialog(cx);
+    }
 }
 
 enum Discovery {
@@ -218,7 +251,7 @@ impl Browser {
             let target = address.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { desktop::mount(&target, &desktop::run) })
+                .spawn(async move { desktop::mount(&target, &desktop::mount_url, &desktop::run) })
                 .await;
             this.update(cx, |this, cx| {
                 this.network.connecting.remove(&key);
@@ -286,7 +319,8 @@ impl Browser {
     pub(super) fn open_network_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let fallback = self.files_focus.clone();
         let previous = self.network.dialog.as_mut().map(|d| &mut d.modal);
-        let modal = Modal::open(previous, &fallback, window, cx);
+        let mut modal = Modal::open(previous, &fallback, window, cx);
+        modal.focus_first();
         self.network.dialog = Some(Dialog {
             modal,
             protocol: Protocol::Smb,
@@ -352,35 +386,6 @@ impl Browser {
         }
     }
 
-    fn network_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(d) = &mut self.network.dialog else {
-            return;
-        };
-        cx.stop_propagation();
-        let before = d.field.text().to_string();
-        let paste = || cx.read_from_clipboard().and_then(|c| c.text());
-        let result = d.field.key(&e.keystroke, paste);
-        if d.field.text() != before {
-            d.error = None;
-            // A typed scheme picks its protocol.
-            if d.field.text().contains("://") {
-                if let Ok(a) = Address::parse(d.field.text(), d.protocol) {
-                    d.protocol = a.protocol();
-                }
-            }
-        }
-        match result {
-            FieldKey::Submit => self.submit_network_dialog(cx),
-            FieldKey::Cancel => self.close_network_dialog(cx),
-            FieldKey::Copied(text) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                cx.notify();
-            }
-            FieldKey::Changed => cx.notify(),
-            FieldKey::Ignored => {}
-        }
-    }
-
     fn with_dialog(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Dialog)) {
         if let Some(d) = &mut self.network.dialog {
             f(d);
@@ -437,7 +442,7 @@ impl Browser {
                             self.row_button(("net-forget", i).into(), "close", 12.)
                                 .invisible()
                                 .group_hover(group.clone(), |s| s.visible())
-                                .tooltip(tip("Remove from Network", t))
+                                .tooltip(tip("Remove from places", t))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.forget_location(&address, cx);
@@ -475,7 +480,7 @@ impl Browser {
             })
             .collect();
         rows.push(
-            self.quiet_row("net-connect".into(), "server", "Connect to server…")
+            self.quiet_row("net-connect".into(), "server", "Connect to server")
                 .on_click(cx.listener(|this, _, window, cx| this.open_network_dialog(window, cx)))
                 .into_any_element(),
         );
@@ -493,91 +498,54 @@ impl Browser {
         };
         let d = self.network.dialog.as_ref()?;
         let t = &self.theme;
-        let focused = d.modal.focus.is_focused(window);
-
-        let protocols = ui::segments(t).children(Protocol::ALL.into_iter().map(|p| {
-            ui::segment(p.name(), p.name(), p == d.protocol, t).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    let focus = this.network.dialog.as_ref().map(|d| d.modal.focus.clone());
-                    this.with_dialog(cx, |d| d.protocol = p);
-                    if let Some(focus) = focus {
-                        window.focus(&focus);
-                    }
-                },
-            ))
-        }));
-
-        let field = ui::input("net-address", focused, d.error.is_some(), t)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, e: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    let focus = this.network.dialog.as_ref().map(|d| d.modal.focus.clone());
-                    this.with_dialog(cx, |d| {
-                        d.field
-                            .mouse_down(e.position.x, e.click_count, e.modifiers.shift)
-                    });
-                    if let Some(focus) = focus {
-                        window.focus(&focus);
-                    }
-                }),
-            )
-            .child(
-                d.field
-                    .render(t, focused, d.protocol.hint(), cx, |b: &mut Browser| {
-                        b.network.dialog.as_mut().map(|d| &mut d.field)
-                    }),
-            );
-
-        let keep = div()
-            .id("net-keep")
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .pt(px(12.))
-            .cursor_pointer()
-            .child(ui::checkbox(if d.keep { Check::On } else { Check::Off }, t))
-            .child("Keep it in places")
+        let protocols = ui::segments(
+            "net-protocol",
+            Protocol::ALL.map(|p| (p, p.name())),
+            d.protocol,
+            cx.listener(|this, p: &Protocol, _, cx| {
+                let p = *p;
+                this.with_dialog(cx, |d| d.protocol = p);
+            }),
+            t,
+        );
+        let look = TextBox {
+            placeholder: d.protocol.hint(),
+            invalid: d.error.is_some(),
+            ..TextBox::default()
+        };
+        let address = text_box::<Dialog>(0, &d.field, look, &d.modal, window, cx, t);
+        let keep = Some("Keep it in places".into());
+        let keep = ui::checkbox("net-keep", d.keep.into(), keep, true, t)
             .on_click(cx.listener(|this, _, _, cx| this.with_dialog(cx, |d| d.keep = !d.keep)));
 
-        let refresh = self
-            .row_button("net-refresh".into(), "refresh", 14.)
-            .tooltip(tip("Look again", t))
-            .on_click(cx.listener(|this, _, _, cx| this.discover(cx)));
-        let hover = t.hover;
-        let found: Vec<AnyElement> = match &d.found {
-            Discovery::Looking => vec![ui::note("Looking…", t).into_any_element()],
-            Discovery::Failed(e) => vec![ui::note(e.clone(), t).into_any_element()],
+        let looking = matches!(d.found, Discovery::Looking);
+        let refresh = ui::glyph_button("net-refresh", "refresh", !looking, t)
+            .why("Looking…", t)
+            .when(!looking, |d| {
+                d.tooltip(tip("Look again", t))
+                    .on_click(cx.listener(|this, _, _, cx| this.discover(cx)))
+            });
+        let nearby = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .child(ui::heading("On this network"))
+            .child(refresh);
+        let found = match &d.found {
+            Discovery::Looking => ui::note("Looking for servers…", t).into_any_element(),
+            Discovery::Failed(e) => ui::failure(e.clone(), t).into_any_element(),
             Discovery::Done(list) if list.is_empty() => {
-                vec![ui::note("No servers found on this network", t).into_any_element()]
+                ui::note("No servers found", t).into_any_element()
             }
-            Discovery::Done(list) => list
-                .iter()
-                .enumerate()
-                .map(|(i, f)| {
+            Discovery::Done(list) => div()
+                .flex()
+                .flex_col()
+                .children(list.iter().enumerate().map(|(i, f)| {
                     let address = f.address.clone();
-                    div()
-                        .id(("net-found", i))
-                        .flex()
-                        .items_center()
-                        .gap(px(11.))
-                        .h(px(40.))
-                        .mx(px(-8.))
-                        .px(px(8.))
-                        .rounded(px(6.))
-                        .hover(move |r| r.bg(hover))
+                    ui::list_row(("net-found", i), true, t)
                         .child(line_icon("server", 20., t.fg.opacity(0.78)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(one_line(f.name.clone()))
-                                .child(
-                                    one_line(address.label())
-                                        .text_size(px(12.))
-                                        .text_color(t.fg2),
-                                ),
-                        )
+                        .child(ui::two_lines(f.name.clone(), address.label(), t))
                         .child(
                             div()
                                 .flex_none()
@@ -590,78 +558,32 @@ impl Browser {
                                 d.protocol = address.protocol();
                                 d.field = TextField::at_end(address.as_str().to_string());
                                 d.error = None;
+                                d.modal.focus_first();
                             })
                         }))
-                        .into_any_element()
-                })
-                .collect(),
+                }))
+                .into_any_element(),
         };
 
-        let body = div()
-            .id("net-body")
-            .child(div().flex().child(protocols))
-            .child(ui::field_label("Address", t).pt(px(16.)))
-            .child(field)
-            .children(d.error.clone().map(|e| {
-                div()
-                    .pt(px(6.))
-                    .text_size(px(12.5))
-                    .text_color(t.error)
-                    .child(body_text("network-error", e, t))
-            }))
-            .child(keep)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(ui::heading("On this network"))
-                    .child(div().pt(px(14.)).child(refresh)),
-            )
-            .children(found)
-            .child(
-                ui::note(
-                    "The desktop asks for any password. Lark never sees or saves it.",
-                    t,
-                )
-                .pt(px(14.)),
-            );
-
-        let sheet = div()
-            .id("net-dialog")
-            .key_context("NetworkDialog")
-            .track_focus(&d.modal.focus)
-            .on_key_down(cx.listener(Self::network_key))
-            .flex()
-            .flex_col()
-            .child(dialog::title("Connect to server", t))
-            .child(dialog::body(body, None, t))
-            .child(dialog::actions(
-                None,
-                [
-                    ui::button("net-cancel", "Cancel", false, true, t)
-                        .on_click(cx.listener(|this, _, _, cx| this.close_network_dialog(cx))),
-                    ui::button("net-go", "Connect", true, true, t)
-                        .on_click(cx.listener(|this, _, _, cx| this.submit_network_dialog(cx))),
-                ],
-            ));
-
-        Some(dialog::frame(
-            &d.modal,
-            p,
-            480.,
-            sheet,
-            cx.listener(|this, _, _, cx| this.close_network_dialog(cx)),
-            window,
-            t,
-        ))
+        let typed = !d.field.text().trim().is_empty();
+        let sheet = Sheet::new(dialog::title("Connect to server", t))
+            .row(ui::row("Protocol", div().flex().child(protocols), t))
+            .row(ui::row("Address", address, t))
+            .rows(d.error.clone().map(|e| ui::under(ui::failure(e, t))))
+            .row(ui::under(keep))
+            .row(div().flex_none().h(px(1.)).bg(t.line))
+            .row(nearby)
+            .row(found)
+            .status("The desktop asks for any password.", false, t)
+            .buttons([
+                ui::button("net-cancel", "Cancel", false, true, t)
+                    .on_click(cx.listener(|this, _, _, cx| this.close_network_dialog(cx))),
+                ui::button("net-go", "Connect", true, typed, t)
+                    .why("Enter a server address", t)
+                    .when(typed, |b| {
+                        b.on_click(cx.listener(|this, _, _, cx| this.submit_network_dialog(cx)))
+                    }),
+            ]);
+        Some(sheet.show::<Dialog>(&d.modal, p, window, cx, t))
     }
-}
-
-fn one_line(text: impl Into<SharedString>) -> Div {
-    div()
-        .whitespace_nowrap()
-        .overflow_hidden()
-        .text_ellipsis()
-        .child(text.into())
 }

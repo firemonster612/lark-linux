@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use gpui::Context;
 
-use crate::browse::listing::{child_counts, read_listing};
+use crate::browse::listing::read_listing;
 use crate::browse::pane::{visible_order, Status};
 use crate::browse::tags;
 
@@ -62,6 +62,7 @@ impl DirWatch {
             wake: wake.clone(),
             wanted,
             changed,
+            dirs: HashSet::new(),
             watches: HashMap::new(),
         };
         std::thread::Builder::new()
@@ -102,12 +103,19 @@ unsafe fn owned(fd: libc::c_int) -> io::Result<File> {
     Ok(File::from(OwnedFd::from_raw_fd(fd)))
 }
 
+fn remove_watch(inotify: &File, wd: libc::c_int) {
+    // SAFETY: a plain syscall. It fails harmlessly for a watch already gone.
+    unsafe { libc::inotify_rm_watch(inotify.as_raw_fd(), wd) };
+}
+
 struct Worker {
     inotify: File,
     wake: Arc<File>,
     wanted: mpsc::Receiver<HashSet<PathBuf>>,
     changed: async_channel::Sender<Vec<PathBuf>>,
-    watches: HashMap<libc::c_int, PathBuf>,
+    dirs: HashSet<PathBuf>,
+    /// The paths each watch stands for. Links to one folder share its watch.
+    watches: HashMap<libc::c_int, Vec<PathBuf>>,
 }
 
 impl Worker {
@@ -147,6 +155,8 @@ impl Worker {
             }
             let due = (last + QUIET).min(first + MAX_WAIT);
             if !changed.is_empty() && Instant::now() >= due {
+                // A folder that was replaced is watched again before its reread.
+                self.add_watches();
                 let batch = changed.drain().collect();
                 if self.changed.send_blocking(batch).is_err() {
                     return;
@@ -168,30 +178,34 @@ impl Worker {
         let Some(wanted) = wanted else {
             return true;
         };
-        let fd = self.inotify.as_raw_fd();
-        self.watches.retain(|&wd, dir| {
-            let keep = wanted.contains(dir);
-            if !keep {
-                // SAFETY: `wd` came from inotify_add_watch on `fd`.
-                unsafe { libc::inotify_rm_watch(fd, wd) };
+        self.dirs = wanted;
+        let inotify = &self.inotify;
+        self.watches.retain(|&wd, dirs| {
+            dirs.retain(|dir| self.dirs.contains(dir));
+            if dirs.is_empty() {
+                remove_watch(inotify, wd);
             }
-            keep
+            !dirs.is_empty()
         });
-        for dir in wanted {
-            if self.watches.values().any(|d| *d == dir) {
-                continue;
-            }
+        self.add_watches();
+        true
+    }
+
+    /// Watches the wanted folders that have no watch and exist.
+    fn add_watches(&mut self) {
+        let watched: HashSet<PathBuf> = self.watches.values().flatten().cloned().collect();
+        for dir in self.dirs.difference(&watched) {
             let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else {
                 continue;
             };
             // SAFETY: `path` is NUL-terminated. Fails for virtual places such
             // as tag locations, which then go unwatched.
-            let wd = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), MASK) };
+            let wd =
+                unsafe { libc::inotify_add_watch(self.inotify.as_raw_fd(), path.as_ptr(), MASK) };
             if wd >= 0 {
-                self.watches.insert(wd, dir);
+                self.watches.entry(wd).or_default().push(dir.clone());
             }
         }
-        true
     }
 
     /// Adds the folders named by pending events to `changed`.
@@ -206,12 +220,16 @@ impl Worker {
                     unsafe { std::ptr::read_unaligned(buf[at..].as_ptr().cast()) };
                 at += HEADER + event.len as usize;
                 if event.mask & libc::IN_Q_OVERFLOW != 0 {
-                    changed.extend(self.watches.values().cloned());
-                } else if event.mask & libc::IN_IGNORED != 0 {
-                    // The folder is gone, or no longer wanted.
-                    changed.extend(self.watches.remove(&event.wd));
+                    changed.extend(self.watches.values().flatten().cloned());
+                } else if event.mask & (libc::IN_IGNORED | libc::IN_MOVE_SELF) != 0 {
+                    // The folder is gone, no longer wanted, or under another path,
+                    // where its watch would follow it.
+                    if let Some(dirs) = self.watches.remove(&event.wd) {
+                        remove_watch(&self.inotify, event.wd);
+                        changed.extend(dirs);
+                    }
                 } else {
-                    changed.extend(self.watches.get(&event.wd).cloned());
+                    changed.extend(self.watches.get(&event.wd).into_iter().flatten().cloned());
                 }
             }
         }
@@ -242,6 +260,14 @@ enum Reread {
 /// The folders pane `p` shows: its own and its Miller columns.
 fn shown(p: &PaneView) -> impl Iterator<Item = &PathBuf> {
     std::iter::once(&p.pane.dir).chain(p.columns.keys())
+}
+
+impl Watch {
+    /// Asks for every folder again on the next render. One that was missing may
+    /// be back.
+    pub(super) fn renew(&mut self) {
+        self.watched.clear();
+    }
 }
 
 impl Browser {
@@ -290,7 +316,8 @@ impl Browser {
     }
 
     fn panes(&self) -> impl Iterator<Item = &PaneView> {
-        self.tabs.iter().flat_map(|t| &t.panes)
+        let panes = self.tabs.iter().flat_map(|t| &t.panes);
+        panes.filter(|p| !p.unread)
     }
 
     fn dirs_changed(&mut self, dirs: &[PathBuf], cx: &mut Context<Self>) {
@@ -327,6 +354,8 @@ impl Browser {
         let next = self.with_pane(id, |this| {
             if this.pane.dir == dir {
                 match this.pane.status {
+                    // It would scan every folder again for a change in one.
+                    _ if !this.pane.lists_one_folder() => Reread::Skip,
                     Status::Loading => Reread::Later,
                     Status::Ready if renaming_here => Reread::Later,
                     Status::Ready => Reread::Pane,
@@ -377,9 +406,8 @@ impl Browser {
                 .background_executor()
                 .spawn(async move {
                     read().map(|listing| {
-                        let counts = child_counts(&listing.entries);
                         let observed = tags::observe(&listing);
-                        (listing, counts, observed)
+                        (listing, observed)
                     })
                 })
                 .await;
@@ -391,10 +419,12 @@ impl Browser {
                         return;
                     }
                     match result {
-                        Ok((listing, counts, observed)) => {
+                        Ok((listing, observed)) => {
                             this.observe_tags(epoch, observed);
                             let display = this.display;
-                            this.pane.relist(listing, counts, display);
+                            this.pane.relist(listing, display);
+                            this.count_items(cx);
+                            this.facts.expire();
                             this.sync_columns(cx);
                             cx.notify();
                         }
@@ -511,6 +541,50 @@ mod tests {
         sleep(Duration::from_millis(100));
         fs::remove_dir(&dir).unwrap();
         assert_eq!(next(&changes), Some(vec![dir]));
+    }
+
+    #[test]
+    fn keeps_watching_a_folder_that_was_replaced() {
+        for renamed in [false, true] {
+            let root = temp(&format!("replaced-{renamed}"));
+            let dir = root.join("dist");
+            fs::create_dir(&dir).unwrap();
+            let (watch, changes) = DirWatch::start().unwrap();
+            watch.set(HashSet::from([dir.clone()]));
+            sleep(Duration::from_millis(100));
+            if renamed {
+                fs::rename(&dir, root.join("old")).unwrap();
+            } else {
+                fs::remove_dir(&dir).unwrap();
+            }
+            fs::create_dir(&dir).unwrap();
+            assert_eq!(next(&changes), Some(vec![dir.clone()]));
+            fs::write(dir.join("new"), "x").unwrap();
+            assert_eq!(next(&changes), Some(vec![dir]), "renamed: {renamed}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn reports_every_path_shown_for_one_folder() {
+        let root = temp("alias");
+        let (dir, link) = (root.join("dir"), root.join("link"));
+        fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let (watch, changes) = DirWatch::start().unwrap();
+        watch.set(HashSet::from([dir.clone(), link.clone()]));
+        sleep(Duration::from_millis(100));
+        fs::write(dir.join("new"), "x").unwrap();
+        let mut batch = next(&changes).unwrap();
+        batch.sort();
+        assert_eq!(batch, [dir.clone(), link]);
+
+        // Dropping one path keeps the watch the other still needs.
+        watch.set(HashSet::from([dir.clone()]));
+        sleep(Duration::from_millis(100));
+        fs::write(dir.join("newer"), "x").unwrap();
+        assert_eq!(next(&changes), Some(vec![dir]));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -9,7 +9,6 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -19,6 +18,7 @@ use quick_xml::{Reader, Writer};
 
 use super::listing::{read_entry, Listing};
 use super::places::Place;
+use super::shared_file::lock_exclusive;
 
 /// How many recent files the place lists.
 pub const LIMIT: usize = 200;
@@ -197,19 +197,6 @@ fn remove(xbel: &str, paths: &[PathBuf]) -> io::Result<String> {
         }
     }
     String::from_utf8(out.into_inner()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
-
-fn lock_exclusive(file: &fs::File) -> io::Result<()> {
-    loop {
-        // SAFETY: the descriptor stays open for this call and while we hold the lock.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            return Ok(());
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
 }
 
 /// `xbel` with `path` marked as used by Lark at `now`, or a new file holding

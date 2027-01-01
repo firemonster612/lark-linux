@@ -64,9 +64,6 @@ pub(super) fn can_rotate(path: &Path) -> bool {
 
 impl Browser {
     pub(super) fn load_menu_capabilities(&mut self, focus: FocusHandle, cx: &mut Context<Self>) {
-        if self.in_trash() {
-            return;
-        }
         let path = self.single_lead().map(|entry| entry.path.clone());
         self.run(
             move || Capabilities::for_path(path.as_deref()),

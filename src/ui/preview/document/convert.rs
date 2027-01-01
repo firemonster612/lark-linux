@@ -6,15 +6,20 @@
 //! cancel flag. When it ends, for any reason, the whole group is killed, so
 //! LibreOffice's `soffice.bin` child can't outlive it.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+use gpui::RenderImage;
+use image::{Frame, RgbaImage};
+use lark::media::open_regular;
+
+use super::MAX_PAGE_PX;
 
 const CONVERT_TIMEOUT: Duration = Duration::from_secs(90);
 const PDFINFO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -94,7 +99,10 @@ fn wordcraft_pages(copy: &Path, pdf: &Path, cancel: &AtomicBool) -> Option<PageS
         cancel,
     )?;
     let mut header = [0; 5];
-    open_regular(&candidate)?.read_exact(&mut header).ok()?;
+    open_regular(&candidate)
+        .ok()?
+        .read_exact(&mut header)
+        .ok()?;
     if &header != b"%PDF-" {
         return None;
     }
@@ -170,7 +178,7 @@ fn offline() -> bool {
 
 /// Copies a regular file of at most `max` bytes.
 fn copy_bounded(src: &Path, dst: &Path, max: u64) -> Result<(), &'static str> {
-    let file = open_regular(src).ok_or("Can't read this document")?;
+    let file = open_regular(src).map_err(|_| "Can't read this document")?;
     if file.metadata().map_or(true, |m| m.len() > max) {
         return Err("This document is too large to preview");
     }
@@ -183,19 +191,9 @@ fn copy_bounded(src: &Path, dst: &Path, max: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Opens `path` only if it is a regular file, without blocking on a FIFO.
-pub fn open_regular(path: &Path) -> Option<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    file.metadata().ok()?.is_file().then_some(file)
-}
-
 /// Each page's size in points, as displayed (rotation applied).
 pub(super) fn page_sizes(pdf: &Path, cancel: &AtomicBool) -> Option<PageSizes> {
-    open_regular(pdf)?;
+    open_regular(pdf).ok()?;
     let out = run(
         Command::new("pdfinfo")
             .args(["-f", "1", "-l"])
@@ -245,30 +243,52 @@ fn parse_page_sizes(info: &str) -> Vec<(f32, f32)> {
     sizes
 }
 
-/// Paints page `page` (1-based) of `pdf` at `dpi` to `out`, a `.png` path.
-pub fn render_page(pdf: &Path, page: usize, dpi: u32, out: &Path, cancel: &AtomicBool) -> bool {
-    let stem = out.with_extension("");
-    let tmp = stem.with_extension("tmp");
+/// Paints page `page` (1-based) of `pdf` at `dpi`.
+pub fn render_page(
+    pdf: &Path,
+    page: usize,
+    dpi: u32,
+    cancel: &AtomicBool,
+) -> Option<Arc<RenderImage>> {
     let n = page.to_string();
-    let ok = run(
+    // With no output name, pdftoppm writes a PPM to stdout.
+    let ppm = run(
         Command::new("pdftoppm")
-            .args(["-f", &n, "-l", &n, "-singlefile", "-png", "-r"])
+            .args(["-f", &n, "-l", &n, "-singlefile", "-cropbox", "-r"])
             .arg(dpi.to_string())
-            .arg(pdf)
-            .arg(&tmp)
-            .stdout(Stdio::null()),
+            .arg(pdf),
         PAGE_TIMEOUT,
         cancel,
-    )
-    .is_some();
-    // pdftoppm adds `.png`; renaming makes the finished file appear at once.
-    let painted = tmp.with_extension("tmp.png");
-    let ok = ok && fs::rename(&painted, out).is_ok();
-    if !ok {
-        let _ = fs::remove_file(&painted);
-    }
-    ok
+    )?;
+    Some(Arc::new(RenderImage::new([Frame::new(bgra(&ppm)?)])))
 }
+
+/// The pixels of an 8-bit binary PPM in BGRA, as GPUI keeps them.
+fn bgra(ppm: &[u8]) -> Option<RgbaImage> {
+    let mut rest = ppm;
+    let mut word = || {
+        let end = rest.iter().position(u8::is_ascii_whitespace)?;
+        let word = std::str::from_utf8(&rest[..end]).ok()?;
+        rest = &rest[end + 1..];
+        Some(word)
+    };
+    let (magic, width, height, max) = (word()?, word()?, word()?, word()?);
+    let (width, height): (u32, u32) = (width.parse().ok()?, height.parse().ok()?);
+    if (magic, max) != ("P6", "255") || width.max(height) > MAX_SIDE {
+        return None;
+    }
+    let (pixels, _) = rest.as_chunks::<3>();
+    let mut out = vec![255; pixels.len() * 4];
+    for (out, [r, g, b]) in out.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+        out[..3].copy_from_slice(&[*b, *g, *r]);
+    }
+    RgbaImage::from_raw(width, height, out)
+}
+
+/// The longest side `paint_dpi` asks for, rounded up.
+const MAX_SIDE: u32 = MAX_PAGE_PX as u32 + 8;
+/// A page that large on both sides, as a PPM.
+const MAX_OUTPUT: u64 = (MAX_SIDE as u64).pow(2) * 3;
 
 /// Runs a helper and returns its stdout once it exits successfully. Gives up,
 /// killing its process group, at `timeout` or when `cancel` is set. Paths
@@ -285,18 +305,23 @@ fn run(cmd: &mut Command, timeout: Duration, cancel: &AtomicBool) -> Option<Vec<
     let kill_group = || unsafe {
         libc::kill(-group, libc::SIGKILL);
     };
-    let reader = child.stdout.take().map(|mut stdout| {
+    let reader = child.stdout.take().map(|stdout| {
         std::thread::spawn(move || {
             let mut out = Vec::new();
-            stdout.read_to_end(&mut out).map(|_| out)
+            stdout
+                .take(MAX_OUTPUT + 1)
+                .read_to_end(&mut out)
+                .map(|_| out)
         })
     });
     let deadline = Instant::now() + timeout;
+    let mut pause = Duration::from_millis(1);
     let success = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status.success(),
             Ok(None) if Instant::now() < deadline && !cancel.load(Ordering::Relaxed) => {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(20));
             }
             _ => {
                 kill_group();
@@ -308,7 +333,7 @@ fn run(cmd: &mut Command, timeout: Duration, cancel: &AtomicBool) -> Option<Vec<
     // Anything the helper left running would hold stdout open.
     kill_group();
     let out = reader.and_then(|r| r.join().ok()?.ok()).unwrap_or_default();
-    success.then_some(out)
+    (success && out.len() as u64 <= MAX_OUTPUT).then_some(out)
 }
 
 #[cfg(test)]
@@ -365,11 +390,19 @@ pub(super) mod tests {
 
     /// A blank letter page, then an A4 page turned on its side.
     pub fn two_page_pdf() -> Vec<u8> {
+        blank_pdf([
+            "/MediaBox [0 0 612 792]",
+            "/MediaBox [0 0 595 842] /Rotate 90",
+        ])
+    }
+
+    fn blank_pdf([first, second]: [&str; 2]) -> Vec<u8> {
+        let page = |boxes| format!("<< /Type /Page /Parent 2 0 R {boxes} /Contents 5 0 R >>");
         let objects = [
             "<< /Type /Catalog /Pages 2 0 R >>",
             "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R >>",
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Rotate 90 /Contents 5 0 R >>",
+            &page(first),
+            &page(second),
             "<< /Length 0 >>\nstream\n\nendstream",
         ];
         let mut pdf = b"%PDF-1.4\n".to_vec();
@@ -393,6 +426,28 @@ pub(super) mod tests {
         pdf
     }
 
+    /// A cropped page paints as it measures, not with the margins cut off it.
+    #[test]
+    fn a_cropped_page_paints_at_its_cropped_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("cropped.pdf");
+        let cropped = "/MediaBox [0 0 1400 1400] /CropBox [0 0 612 792]";
+        fs::write(&pdf, blank_pdf([cropped, cropped])).unwrap();
+        let never = AtomicBool::new(false);
+        assert_eq!(page_sizes(&pdf, &never).unwrap()[0], (612., 792.));
+
+        let size = render_page(&pdf, 1, 72, &never).unwrap().size(0);
+        assert_eq!((size.width.0, size.height.0), (612, 792));
+    }
+
+    #[test]
+    fn a_helper_that_says_too_much_fails() {
+        let never = AtomicBool::new(false);
+        let mut cmd = Command::new("head");
+        cmd.args(["-c", &(MAX_OUTPUT + 1).to_string(), "/dev/zero"]);
+        assert!(run(&mut cmd, Duration::from_secs(30), &never).is_none());
+    }
+
     #[test]
     fn measures_and_paints_pdf_pages() {
         let dir = tempfile::tempdir().unwrap();
@@ -404,23 +459,23 @@ pub(super) mod tests {
             [(612., 792.), (842., 595.)]
         );
 
-        let png = dir.path().join("page.png");
-        assert!(render_page(&pdf, 2, 36, &png, &never));
-        assert_eq!(image::image_dimensions(&png).unwrap(), (421, 298));
-        assert!(!render_page(
-            &pdf,
-            9,
-            36,
-            &dir.path().join("none.png"),
-            &never
-        ));
-        let mut left: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name())
-            .collect();
-        left.sort();
-        assert_eq!(left, ["page.png", "two.pdf"]);
+        let page = render_page(&pdf, 2, 36, &never).unwrap();
+        let size = page.size(0);
+        assert_eq!((size.width.0, size.height.0), (421, 298));
+        assert!(page.as_bytes(0).unwrap().iter().all(|&b| b == 255));
+        assert!(render_page(&pdf, 9, 36, &never).is_none());
+    }
+
+    #[test]
+    fn ppm_pixels_become_bgra() {
+        let page = bgra(b"P6\n2 1\n255\n\x01\x02\x03\x0a\x20\x0c").unwrap();
+        assert_eq!(page.dimensions(), (2, 1));
+        assert_eq!(page.as_raw(), &[3, 2, 1, 255, 12, 32, 10, 255]);
+        assert!(bgra(b"P6\n2 2\n255\n\x01\x02\x03").is_none());
+        assert!(bgra(b"P5\n1 1\n255\n\x01\x02\x03").is_none());
+        // The GPU's atlas panics on a side past its limit.
+        let strip = [b"P6\n100000 1\n255\n".as_slice(), &[0; 300_000]].concat();
+        assert!(bgra(&strip).is_none());
     }
 
     #[test]

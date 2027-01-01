@@ -241,6 +241,82 @@ fn batch_rename_undo_and_redo_can_swap_names() {
 }
 
 #[test]
+fn batch_rename_undo_untangles_chains_cycles_and_a_blocked_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("Trash");
+    let path = |name: &str| tmp.path().join(name);
+    // Each file holds its old name: a chain, a cycle of three, a plain rename
+    // and one whose old name another app took.
+    let renames = [
+        ("c1", "c2"),
+        ("c2", "c3"),
+        ("c3", "c4"),
+        ("r1", "r2"),
+        ("r2", "r3"),
+        ("r3", "r1"),
+        ("plain", "renamed"),
+        ("taken", "moved"),
+    ];
+    for (from, to) in renames {
+        fs::write(path(to), from).unwrap();
+    }
+    fs::write(path("taken"), "another app").unwrap();
+    let items = renames.map(|(from, to)| Placed::new(path(from), path(to)));
+    let undo = replay_at(vec![Change::Renames(items.into())], &home, false);
+
+    assert_eq!(undo.batch.done.len(), 7);
+    assert_eq!(undo.batch.failed[0].source, path("moved"));
+    assert!(matches!(&undo.pending[..], [Change::Move(item)] if item.to == path("moved")));
+    for (from, _) in &renames[..7] {
+        assert_eq!(fs::read_to_string(path(from)).unwrap(), *from);
+    }
+    assert_eq!(fs::read_to_string(path("taken")).unwrap(), "another app");
+    assert_eq!(fs::read_to_string(path("moved")).unwrap(), "taken");
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 9);
+
+    let redo = replay_at(undo.inverse, &home, true);
+    assert!(redo.batch.failed.is_empty(), "{:?}", redo.batch.failed);
+    for (from, to) in &renames[..7] {
+        assert_eq!(fs::read_to_string(path(to)).unwrap(), *from);
+    }
+}
+
+#[test]
+fn undo_leaves_a_moved_folder_whose_contents_changed_and_forgets_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("Trash");
+    let (from, to) = (tmp.path().join("from"), tmp.path().join("to"));
+    fs::create_dir(&to).unwrap();
+    fs::write(to.join("note"), b"original").unwrap();
+    let moved = Placed::new(from.clone(), to.clone());
+    fs::write(to.join("note"), b"edited").unwrap();
+    let undo = replay_at(vec![Change::Move(moved)], &home, false);
+    assert!(undo.batch.failed[0].changed);
+    assert!(undo.pending.is_empty() && undo.inverse.is_empty());
+    assert!(to.exists() && !from.exists());
+}
+
+#[test]
+fn undo_skips_a_folder_whose_contents_changed_before_it_was_trashed() {
+    for edited in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("Trash");
+        let folder = tmp.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("note"), b"original").unwrap();
+        let prior = Placed::new(folder.clone(), folder.clone());
+        if edited {
+            fs::write(folder.join("note"), b"edited").unwrap();
+        }
+        let trashed = trash::trash_one(&home, &folder, &[]).unwrap();
+        let change = Change::Restore(prior.moved_to(trashed));
+        let undo = replay_at(vec![change], &home, false);
+        assert_eq!(folder.exists(), !edited);
+        assert_eq!(undo.batch.failed.len(), usize::from(edited));
+    }
+}
+
+#[test]
 fn undo_and_redo_skip_changed_items() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("Trash");

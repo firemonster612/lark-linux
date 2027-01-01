@@ -8,7 +8,6 @@
 
 mod stream;
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -16,34 +15,31 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, div, fill, img, point, prelude::*, px, Bounds, Context, CursorStyle, DispatchPhase,
-    Entity, Hsla, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, PathBuilder, Pixels, RenderImage, SharedString, Task, Window,
+    Entity, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    Pixels, RenderImage, SharedString, Task, Window,
 };
 
+use super::retired::Retired;
+use super::viewer_bar::{bar, FRAME_R};
 use crate::ui::theme::Theme;
-use crate::ui::widgets::{body_text, line_icon};
+use crate::ui::widgets::icon_button::icon_button;
+use crate::ui::widgets::{body_text, line_icon, tip};
 use stream::{Decoder, Frame, Info, Proc};
 
 const AUDIO_EXTS: &[&str] = &[
     "mp3", "flac", "ogg", "oga", "opus", "wav", "m4a", "aac", "wma", "aif", "aiff", "mka",
 ];
 /// How often the clock moves while playing. Video checks for its next frame
-/// at about twice the 30 fps cap; audio only moves the time and bar.
+/// at about twice the 30 fps cap; audio only moves the time and bar. A tick
+/// redraws only if something on screen changed.
 const VIDEO_TICK: Duration = Duration::from_millis(15);
 const AUDIO_TICK: Duration = Duration::from_millis(100);
-/// GPUI's atlas destroys a texture as soon as an image is dropped, without
-/// waiting for the GPU, and the renderer waits for frame N - 1 only after
-/// submitting frame N. So a frame stays in the atlas until three renders
-/// after it was last on screen.
-const KEEP_RENDERS: u64 = 3;
-/// On close no more renders come, so wait this long instead.
-const RELEASE_DELAY: Duration = Duration::from_millis(250);
-const BAR_H: f32 = 40.;
-const MONO: &str = "Noto Sans Mono";
 
 pub(super) struct Player {
     path: PathBuf,
     pub(super) theme: Theme,
+    /// The picture is narrower than the bar, with black beside it.
+    pub(super) pillared: bool,
     load: Load,
     /// Seconds. Moves with the clock while playing.
     position: f64,
@@ -54,10 +50,11 @@ pub(super) struct Player {
     session: Option<Session>,
     /// The frame to draw.
     frame: Option<Arc<RenderImage>>,
-    /// Frames that were rendered, each with the last render that showed it,
-    /// oldest first. Frames replaced before a render never reach the atlas.
-    rendered: VecDeque<(Arc<RenderImage>, u64)>,
-    renders: u64,
+    /// Whether `frame` was drawn, so the GPU may still use it.
+    drawn: bool,
+    retired: Retired,
+    /// The seek bar's width in device pixels at the last paint.
+    bar_px: f32,
     drag: Option<Drag>,
     ticker: Option<Task<()>>,
     /// A one-frame decode for the poster or a paused seek.
@@ -106,6 +103,11 @@ impl Session {
     }
 }
 
+/// A slider's height, and its knob's size at rest and while dragged.
+const SLIDER_H: f32 = 28.;
+const KNOB: f32 = 12.;
+const KNOB_HELD: f32 = 16.;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Slider {
     Seek,
@@ -141,18 +143,13 @@ impl Player {
         });
         cx.on_release(|p: &mut Self, cx| {
             p.cancel_probe.store(true, Ordering::Relaxed);
-            let frames: Vec<_> = p.rendered.drain(..).map(|(frame, _)| frame).collect();
-            cx.spawn(async move |cx| {
-                cx.background_executor().timer(RELEASE_DELAY).await;
-                cx.update(|cx| frames.into_iter().for_each(|f| cx.drop_image(f, None)))
-                    .ok();
-            })
-            .detach();
+            p.retired.release(p.frame.take(), cx);
         })
         .detach();
         Player {
             path,
             theme,
+            pillared: false,
             load: Load::Probing,
             position: 0.,
             volume: 1.,
@@ -160,8 +157,9 @@ impl Player {
             ended: false,
             session: None,
             frame: None,
-            rendered: VecDeque::new(),
-            renders: 0,
+            drawn: false,
+            retired: Retired::default(),
+            bar_px: 0.,
             drag: None,
             ticker: None,
             still: None,
@@ -170,11 +168,37 @@ impl Player {
         }
     }
 
+    /// Whether there is nothing to show yet: no answer from the probe, or no
+    /// first frame.
+    pub(super) fn loading(&self) -> bool {
+        match self.load {
+            Load::Probing => true,
+            Load::Ready(_) => self.frame.is_none() && self.still.is_some(),
+            Load::Failed(_) => false,
+        }
+    }
+
     fn info(&self) -> Option<Info> {
         match self.load {
             Load::Ready(info) => Some(info),
             _ => None,
         }
+    }
+
+    /// The least width that holds the bar's buttons, time and both sliders.
+    /// From an hour on, the time is longer.
+    pub(super) fn min_width(&self) -> f32 {
+        if self.info().is_some_and(|info| info.duration >= 3600.) {
+            360.
+        } else {
+            280.
+        }
+    }
+
+    /// The size of a video's frames, upright.
+    pub(super) fn frame_size(&self) -> Option<(u32, u32)> {
+        let video = self.info()?.video?;
+        Some((video.width, video.height))
     }
 
     fn loaded(&mut self, result: Result<Info, &'static str>, cx: &mut Context<Self>) {
@@ -190,7 +214,7 @@ impl Player {
 
     fn fail(&mut self, message: &'static str, cx: &mut Context<Self>) {
         self.stop();
-        self.frame = None;
+        self.show(None);
         self.load = Load::Failed(message.into());
         cx.notify();
     }
@@ -264,12 +288,24 @@ impl Player {
             return false;
         };
         let now = session.position();
-        if let Some(image) = session.due_frame(now) {
-            self.frame = Some(image);
+        let frame = session.due_frame(now);
+        // The clock's text and the end of the bar, which in a video moves
+        // with the next frame.
+        let bar_px = match info.video {
+            Some(_) => 0.,
+            None => f64::from(self.bar_px),
+        };
+        let drawn = |at: f64| (at as u64, (at / info.duration * bar_px) as u64);
+        let position = now.min(info.duration);
+        let ended = now >= info.duration;
+        if ended || frame.is_some() || drawn(position) != drawn(self.position) {
+            cx.notify();
         }
-        self.position = now.min(info.duration);
-        cx.notify();
-        if now < info.duration {
+        self.position = position;
+        if let Some(image) = frame {
+            self.show(Some(image));
+        }
+        if !ended {
             return true;
         }
         self.session = None;
@@ -277,23 +313,11 @@ impl Player {
         false
     }
 
-    /// Records the frame about to be drawn and drops frames off screen for
-    /// `KEEP_RENDERS` renders from the window's atlas.
-    fn track_frames(&mut self, window: &mut Window) {
-        self.renders += 1;
-        if let Some(frame) = &self.frame {
-            match self.rendered.back_mut() {
-                Some((last, n)) if Arc::ptr_eq(last, frame) => *n = self.renders,
-                _ => self.rendered.push_back((frame.clone(), self.renders)),
-            }
-        }
-        while let Some((_, n)) = self.rendered.front() {
-            if self.renders - n < KEEP_RENDERS {
-                break;
-            }
-            if let Some((old, _)) = self.rendered.pop_front() {
-                window.drop_image(old).ok();
-            }
+    fn show(&mut self, frame: Option<Arc<RenderImage>>) {
+        let old = std::mem::replace(&mut self.frame, frame);
+        // A hidden window isn't drawn, and its frames would pile up.
+        if std::mem::take(&mut self.drawn) {
+            old.into_iter().for_each(|old| self.retired.push(old));
         }
     }
 
@@ -320,9 +344,9 @@ impl Player {
             this.update(cx, |p, cx| {
                 p.still = None;
                 if let Some(frame) = frame {
-                    p.frame = Some(frame.image);
-                    cx.notify();
+                    p.show(Some(frame.image));
                 }
+                cx.notify();
             })
             .ok();
         }));
@@ -410,22 +434,39 @@ impl Player {
 
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.track_frames(window);
+        for frame in self.retired.next_render() {
+            window.drop_image(frame).ok();
+        }
+        self.drawn = self.frame.is_some();
         let t = self.theme.clone();
-        let root = div().size_full().flex().flex_col().overflow_hidden();
+        let root = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(FRAME_R))
+            .bg(t.paper_low);
         let info = match &self.load {
             Load::Ready(info) => *info,
             Load::Probing => return root.child(message("", &t)),
             Load::Failed(text) => return root.child(message(text.clone(), &t)),
         };
         let playing = self.session.is_some();
+        let start = if self.ended { "replay" } else { "play" };
         let entity = cx.entity();
 
         // Audio shows a note while playing and the play disc otherwise.
         let picture = match (&self.frame, info.video) {
             (Some(frame), Some(_)) => img(ImageSource::Render(frame.clone()))
                 .size_full()
-                .object_fit(ObjectFit::Contain)
+                .rounded_t(px(FRAME_R))
+                // Unless pillared, the stage has the video's shape to within a
+                // pixel, which Contain would leave black beside it.
+                .object_fit(if self.pillared {
+                    ObjectFit::Contain
+                } else {
+                    ObjectFit::Cover
+                })
                 .into_any_element(),
             (_, None) if playing => line_icon("music", 72., t.fg2.opacity(0.5)).into_any_element(),
             _ => div().into_any_element(),
@@ -438,11 +479,8 @@ impl Render for Player {
             .flex()
             .items_center()
             .justify_center()
-            .bg(if info.video.is_some() {
-                gpui::black()
-            } else {
-                t.preview_body
-            })
+            .rounded_t(px(FRAME_R))
+            .when(info.video.is_some(), |d| d.bg(gpui::black()))
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_click(cx.listener(|p, _, _, cx| {
@@ -466,15 +504,7 @@ impl Render for Player {
                                 .size(px(60.))
                                 .rounded_full()
                                 .bg(gpui::hsla(0., 0., 0., 0.5))
-                                .child(glyph(
-                                    if self.ended {
-                                        Glyph::Replay
-                                    } else {
-                                        Glyph::Play
-                                    },
-                                    26.,
-                                    gpui::white(),
-                                )),
+                                .child(line_icon(start, 26., gpui::white())),
                         ),
                 )
             });
@@ -482,61 +512,62 @@ impl Render for Player {
         let audible = self.audible();
         let volume = if audible { self.volume } else { 0. };
         let speaker = match volume {
-            v if v <= 0. => Glyph::Muted,
-            v if v < 0.5 => Glyph::Sound(1),
-            _ => Glyph::Sound(2),
+            v if v <= 0. => "volume-muted",
+            v if v < 0.5 => "volume-low",
+            _ => "volume-high",
         };
+        let held = |kind| self.drag.as_ref().is_some_and(|drag| drag.slider == kind);
         let progress = (self.position / info.duration).clamp(0., 1.) as f32;
-        let bar = div()
-            .flex_none()
-            .h(px(BAR_H))
-            .px(px(8.))
-            .flex()
-            .items_center()
+        let bar = bar(&t)
             .gap(px(8.))
-            .bg(t.preview_bg)
-            .border_t_1()
-            .border_color(t.line)
+            // The seek bar ends as far in as a button's glyph.
+            .when(!info.audio, |d| d.pr(px(12.)))
             .child(
-                button("player-play", &t)
-                    .on_click(cx.listener(|p, _, _, cx| {
-                        cx.stop_propagation();
-                        p.toggle(cx);
-                    }))
-                    .child(glyph(
-                        match (playing, self.ended) {
-                            (true, _) => Glyph::Pause,
-                            (false, true) => Glyph::Replay,
-                            (false, false) => Glyph::Play,
-                        },
-                        16.,
-                        t.fg,
-                    )),
+                icon_button(
+                    "player-play",
+                    if playing { "pause" } else { start },
+                    true,
+                    &t,
+                )
+                .tooltip(tip(
+                    match (playing, self.ended) {
+                        (true, _) => "Pause",
+                        (false, true) => "Play again",
+                        (false, false) => "Play",
+                    },
+                    &t,
+                ))
+                .on_click(cx.listener(|p, _, _, cx| {
+                    cx.stop_propagation();
+                    p.toggle(cx);
+                })),
             )
+            .child(div().flex_none().child(format!(
+                "{} / {}",
+                clock(self.position),
+                clock(info.duration)
+            )))
             .child(
-                div()
-                    .flex_none()
-                    .font_family(MONO)
-                    .text_size(px(11.))
-                    .text_color(t.fg2)
-                    .child(format!(
-                        "{} / {}",
-                        clock(self.position),
-                        clock(info.duration)
-                    )),
+                slider(
+                    entity.clone(),
+                    Slider::Seek,
+                    progress,
+                    held(Slider::Seek),
+                    &t,
+                )
+                .flex_1(),
             )
-            .child(slider(entity.clone(), Slider::Seek, progress, &t).flex_1())
             .when(info.audio, |d| {
                 d.child(
-                    button("player-mute", &t)
+                    icon_button("player-mute", speaker, true, &t)
+                        .tooltip(tip(if volume > 0. { "Mute" } else { "Unmute" }, &t))
                         .on_click(cx.listener(|p, _, _, cx| {
                             cx.stop_propagation();
                             p.toggle_mute(cx);
-                        }))
-                        .child(glyph(speaker, 16., t.fg)),
+                        })),
                 )
                 .child(
-                    slider(entity, Slider::Volume, volume, &t)
+                    slider(entity, Slider::Volume, volume, held(Slider::Volume), &t)
                         .w(px(72.))
                         .flex_none(),
                 )
@@ -558,37 +589,38 @@ fn message(text: impl Into<SharedString>, t: &Theme) -> impl IntoElement {
         .child(body_text("player-message", text, t))
 }
 
-/// A round 28px control. Clicking leaves keyboard focus with the parent.
-fn button(id: &'static str, t: &Theme) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(28.))
-        .rounded_full()
-        .cursor_pointer()
-        .hover(|d| d.bg(t.hover))
-        .active(|d| d.opacity(0.7))
-        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-}
-
 /// A horizontal track that starts a drag on press and follows the pointer
-/// anywhere in the window until release.
+/// anywhere in the window until release. `held` while it does.
 fn slider(
     player: Entity<Player>,
     kind: Slider,
     value: f32,
+    held: bool,
     t: &Theme,
 ) -> gpui::Canvas<gpui::Hitbox> {
-    let (track, filled, knob, ring) = (t.fg.opacity(0.16), t.accent, t.window_bg, t.line);
+    let (track, filled, knob) = (t.fg.opacity(0.16), t.accent, t.fg);
     canvas(
-        |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+        {
+            let player = player.clone();
+            move |bounds, window, cx| {
+                if kind == Slider::Seek {
+                    let width = f32::from(bounds.size.width) * window.scale_factor();
+                    player.update(cx, |p, _| p.bar_px = width);
+                }
+                // Past the ends too, so the knob is as easy to grab there.
+                let past = px((SLIDER_H - KNOB_HELD) / 2.);
+                let target = Bounds::from_corners(
+                    point(bounds.left() - past, bounds.top()),
+                    point(bounds.right() + past, bounds.bottom()),
+                );
+                window.insert_hitbox(target, gpui::HitboxBehavior::Normal)
+            }
+        },
         move |bounds, hitbox, window, _| {
-            let r = px(6.);
-            let left = bounds.left() + r;
-            let width = (bounds.size.width - r * 2.).max(px(1.));
+            let r = px(if held { KNOB_HELD } else { KNOB } / 2.);
+            let end = px(KNOB_HELD / 2.);
+            let left = bounds.left() + end;
+            let width = (bounds.size.width - end * 2.).max(px(1.));
             let mid = bounds.center().y;
             let fraction = move |x: Pixels| ((x - left) / width).clamp(0., 1.);
             let x = left + width * value;
@@ -598,12 +630,7 @@ fn slider(
             window.paint_quad(fill(line(left, left + width), track).corner_radii(px(2.)));
             window.paint_quad(fill(line(left, x), filled).corner_radii(px(2.)));
             let dot = Bounds::from_corners(point(x - r, mid - r), point(x + r, mid + r));
-            window.paint_quad(
-                fill(dot, knob)
-                    .corner_radii(r)
-                    .border_widths(px(1.))
-                    .border_color(ring),
-            );
+            window.paint_quad(fill(dot, knob).corner_radii(r));
             window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
 
             let dragging = {
@@ -644,118 +671,7 @@ fn slider(
             });
         },
     )
-    .h(px(20.))
-}
-
-#[derive(Clone, Copy)]
-enum Glyph {
-    Play,
-    Pause,
-    Replay,
-    /// A speaker with one or two waves.
-    Sound(u8),
-    Muted,
-}
-
-/// Control icons drawn as paths, since the icon theme has no pause or volume.
-fn glyph(glyph: Glyph, size: f32, color: Hsla) -> impl IntoElement {
-    canvas(
-        |_, _, _| {},
-        move |b, _, window, _| {
-            // Coordinates are on a 16-unit grid.
-            let s = f32::from(b.size.width) / 16.;
-            let p = |x: f32, y: f32| point(b.origin.x + px(x * s), b.origin.y + px(y * s));
-            // Arc radii are lengths, so they scale without the origin.
-            let radii = |r: f32| point(px(r * s), px(r * s));
-            let mut paint = |build: &dyn Fn(&mut PathBuilder), mut path: PathBuilder| {
-                build(&mut path);
-                if let Ok(path) = path.build() {
-                    window.paint_path(path, color);
-                }
-            };
-            let speaker = |path: &mut PathBuilder| {
-                path.add_polygon(
-                    &[
-                        p(1.5, 6.),
-                        p(4.5, 6.),
-                        p(8.5, 2.5),
-                        p(8.5, 13.5),
-                        p(4.5, 10.),
-                        p(1.5, 10.),
-                    ],
-                    true,
-                )
-            };
-            let stroke = || PathBuilder::stroke(px(1.6 * s));
-            match glyph {
-                Glyph::Play => paint(
-                    &|path| path.add_polygon(&[p(4.5, 2.5), p(13.5, 8.), p(4.5, 13.5)], true),
-                    PathBuilder::fill(),
-                ),
-                Glyph::Pause => paint(
-                    &|path| {
-                        path.add_polygon(
-                            &[p(3.5, 2.5), p(6.5, 2.5), p(6.5, 13.5), p(3.5, 13.5)],
-                            true,
-                        );
-                        path.add_polygon(
-                            &[p(9.5, 2.5), p(12.5, 2.5), p(12.5, 13.5), p(9.5, 13.5)],
-                            true,
-                        );
-                    },
-                    PathBuilder::fill(),
-                ),
-                Glyph::Replay => {
-                    // Three quarters of a circle, with an arrowhead at its start.
-                    paint(
-                        &|path| {
-                            path.move_to(p(8., 3.));
-                            path.arc_to(radii(5.), px(0.), true, true, p(3., 8.));
-                        },
-                        stroke(),
-                    );
-                    paint(
-                        &|path| path.add_polygon(&[p(8., 0.5), p(11., 3.), p(8., 5.5)], true),
-                        PathBuilder::fill(),
-                    );
-                }
-                Glyph::Sound(waves) => {
-                    paint(&speaker, PathBuilder::fill());
-                    for (i, r) in [(1, 2.5), (2, 5.)] {
-                        if waves >= i {
-                            paint(
-                                &|path| {
-                                    path.move_to(p(9.5 + r * 0.5, 8. - r * 0.866));
-                                    path.arc_to(
-                                        radii(r),
-                                        px(0.),
-                                        false,
-                                        true,
-                                        p(9.5 + r * 0.5, 8. + r * 0.866),
-                                    );
-                                },
-                                stroke(),
-                            );
-                        }
-                    }
-                }
-                Glyph::Muted => {
-                    paint(&speaker, PathBuilder::fill());
-                    paint(
-                        &|path| {
-                            path.move_to(p(10.5, 5.5));
-                            path.line_to(p(15., 10.5));
-                            path.move_to(p(15., 5.5));
-                            path.line_to(p(10.5, 10.5));
-                        },
-                        stroke(),
-                    );
-                }
-            }
-        },
-    )
-    .size(px(size))
-    .flex_none()
+    .h(px(SLIDER_H))
 }
 
 /// 75.4 s as "1:15"; an hour or more as "1:02:03".
@@ -788,5 +704,69 @@ mod tests {
         assert_eq!(clock(75.9), "1:15");
         assert_eq!(clock(3723.), "1:02:03");
         assert_eq!(clock(-1.), "0:00");
+    }
+
+    /// A covered window isn't drawn, but playback goes on.
+    #[test]
+    fn frames_that_were_never_drawn_are_not_kept() {
+        gpui::Application::headless().run(|cx| {
+            let path = PathBuf::from("missing.mp4");
+            let player = cx.new(|cx| Player::new(path, crate::ui::theme::daylight(), cx));
+            player.update(cx, |p, _| {
+                let frame = || {
+                    let pixels = image::RgbaImage::new(1, 1);
+                    Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
+                };
+                p.show(frame());
+                p.drawn = true;
+                (0..100).for_each(|_| p.show(frame()));
+                let freed: usize = (0..4).map(|_| p.retired.next_render().count()).sum();
+                assert_eq!(freed, 1, "only the frame that was drawn waits");
+            });
+            cx.spawn(async |cx| cx.update(|cx| cx.quit()).unwrap())
+                .detach();
+        });
+    }
+
+    /// Waits for the player to have something to show, which it must once.
+    fn settles(path: PathBuf, check: impl FnOnce(&Player) + 'static) {
+        gpui::Application::headless().run(move |cx| {
+            let player = cx.new(|cx| Player::new(path, crate::ui::theme::daylight(), cx));
+            assert!(player.read(cx).loading());
+            cx.spawn(async move |cx| {
+                let started = Instant::now();
+                while player.read_with(cx, |p, _| p.loading()).unwrap() {
+                    assert!(started.elapsed() < Duration::from_secs(20));
+                    let tick = Duration::from_millis(5);
+                    cx.background_executor().timer(tick).await;
+                }
+                player.read_with(cx, |p, _| check(p)).unwrap();
+                cx.update(|cx| cx.quit()).unwrap();
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn loading_ends_with_a_frame_or_sound_or_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, source: &str| {
+            let path = dir.path().join(name);
+            let made = std::process::Command::new("ffmpeg")
+                .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", source])
+                .arg(&path)
+                .status();
+            made.is_ok_and(|s| s.success()).then_some(path)
+        };
+        let video = make("clip.mkv", "testsrc=size=320x240:rate=10:duration=1");
+        let sound = make("tone.ogg", "sine=duration=1");
+        let (Some(video), Some(sound)) = (video, sound) else {
+            return eprintln!("skipping: ffmpeg missing");
+        };
+        let broken = dir.path().join("broken.mp4");
+        std::fs::write(&broken, "not a video").unwrap();
+        settles(video, |p| assert!(p.frame.is_some()));
+        settles(sound, |p| assert!(matches!(p.load, Load::Ready(_))));
+        settles(broken, |p| assert!(matches!(p.load, Load::Failed(_))));
     }
 }

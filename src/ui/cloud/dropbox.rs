@@ -140,7 +140,7 @@ impl Client {
         Err(FAILED.into())
     }
 
-    pub fn status(&mut self, path: &Path, folder: bool) -> Option<Status> {
+    pub fn status(&mut self, path: &Path) -> Option<Status> {
         let args = [("path", path.to_str()?)];
         if let Ok(emblems) = self.request("get_emblems", &args, "emblems") {
             if let Some(state) = emblems.iter().find_map(|s| status(s)) {
@@ -150,10 +150,6 @@ impl Client {
         let values = self
             .request("icon_overlay_file_status", &args, "status")
             .ok()?;
-        if folder {
-            // A legacy folder tag indicates sharing, never sync progress.
-            let _ = self.request("get_folder_tag", &args, "tag");
-        }
         values.iter().find_map(|s| status(s))
     }
 
@@ -186,7 +182,7 @@ impl Client {
     }
 
     pub fn exclude(&mut self, path: &Path, exclude: bool) -> Result<(), String> {
-        if exclude && self.status(path, true) != Some(Status::Synced) {
+        if exclude && self.status(path) != Some(Status::Synced) {
             return Err("Wait for Dropbox to finish syncing this folder first.".into());
         }
         let (command, key) = if exclude {
@@ -274,7 +270,6 @@ mod tests {
                 ("get_emblems\npath\t/d/a\\tb\\n\\\\c\n", "ok\nemblems\tdropbox-syncing"),
                 ("get_emblems\npath\t/d\n", "notok\nUnknown command"),
                 ("icon_overlay_file_status\npath\t/d\n", "ok\nstatus\tup to date"),
-                ("get_folder_tag\npath\t/d\n", "ok\ntag\tshared"),
                 ("icon_overlay_context_options\npaths\t/d\n", "ok\noptions\tCopy%20link~~copylink\tMore~!Share%7Ehelp%7Eshare%7CBrowse%7E%7Ebrowse~ignored"),
                 ("icon_overlay_context_action\npaths\t/d\nverb\tcopylink\n", "ok"),
                 ("get_ignore_set\n", "ok\nignore_set\t/d/archive"),
@@ -289,10 +284,10 @@ mod tests {
         let mut client = Client::at(&path).unwrap();
         let root = Path::new("/d");
         assert_eq!(
-            client.status(Path::new("/d/a\tb\n\\c"), false),
+            client.status(Path::new("/d/a\tb\n\\c")),
             Some(Status::Syncing)
         );
-        assert_eq!(client.status(root, true), Some(Status::Synced));
+        assert_eq!(client.status(root), Some(Status::Synced));
         let verbs = client.options(root).unwrap();
         assert_eq!(verbs[0].label, "Copy link");
         assert!(!verbs[1].enabled);

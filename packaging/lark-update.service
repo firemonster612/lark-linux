@@ -5,4 +5,5 @@ Description=Build and install the latest stable Lark
 Type=oneshot
 ExecStart=%h/.local/lib/lark/update
 Nice=15
+IOSchedulingClass=idle
 Environment=GIT_TERMINAL_PROMPT=0 CARGO_BUILD_JOBS=2

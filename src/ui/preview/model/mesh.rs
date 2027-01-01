@@ -4,9 +4,7 @@
 //! nothing outside its own folder.
 
 use std::collections::HashMap;
-use std::fs::OpenOptions;
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 mod gltf;
@@ -22,6 +20,9 @@ pub const MAX_TRIANGLES: usize = 750_000;
 const MAX_NODE_VISITS: usize = 100_000;
 /// Faces meeting at less than this angle share a smoothed normal.
 const CREASE_COS: f32 = 0.82; // about 35 degrees
+/// Most faces meeting at a point that are compared for smoothing. The cost
+/// is their number squared; past this the faces stay flat.
+const MAX_SMOOTHED: usize = 512;
 
 /// A mesh centered on the origin and scaled to fit the unit sphere.
 pub struct Mesh {
@@ -47,21 +48,11 @@ pub fn load(path: &Path) -> Result<Mesh, String> {
     Mesh::new(positions, triangles)
 }
 
-/// Reads a regular file of at most `MAX_BYTES`. The open doesn't block and the
-/// type check runs on the opened handle, so a FIFO is refused instead of
-/// waiting for a writer.
+/// Reads a regular file of at most `MAX_BYTES`.
 fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
     let unreadable = || "Can't read this model".to_string();
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|_| unreadable())?;
-    let meta = file.metadata().map_err(|_| unreadable())?;
-    if !meta.is_file() {
-        return Err(unreadable());
-    }
-    let len = meta.len();
+    let file = lark::media::open_regular(path).map_err(|_| unreadable())?;
+    let len = file.metadata().map_err(|_| unreadable())?.len();
     if len > MAX_BYTES {
         return Err(too_large());
     }
@@ -146,8 +137,12 @@ fn corner_normals(positions: &[Vec3], triangles: &[[u32; 3]]) -> Vec<[Vec3; 3]> 
         .enumerate()
         .map(|(f, t)| {
             t.map(|i| {
+                let near = &around[welded[i as usize] as usize];
+                if near.len() > MAX_SMOOTHED {
+                    return units[f];
+                }
                 let mut sum = [0.0; 3];
-                for &g in &around[welded[i as usize] as usize] {
+                for &g in near {
                     if dot(units[f], units[g as usize]) >= CREASE_COS {
                         sum = [0, 1, 2].map(|k| sum[k] + faces[g as usize][k]);
                     }
@@ -316,6 +311,30 @@ f 4 8 7 3
                 assert!(dot(*n, normalize(center)) > 0.5);
                 assert!((dot(*n, normalize(cross(sub(b, a), sub(c, a)))) - 1.0).abs() < 1e-4);
             }
+        }
+    }
+
+    #[test]
+    fn a_face_with_very_many_corners_loads_quickly() {
+        let n = 50_000;
+        let mut text = String::from("v 0 0 1\n");
+        for i in 0..n {
+            let a = i as f32 / n as f32 * std::f32::consts::TAU;
+            text += &format!("v {} {} 0\n", a.cos(), a.sin());
+        }
+        text += "f";
+        (1..=n + 1).for_each(|i| text += &format!(" {i}"));
+        let (sent, loaded) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (positions, triangles) = obj(text.as_bytes()).unwrap();
+            sent.send(Mesh::new(positions, triangles).unwrap())
+        });
+        let mesh = loaded
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(mesh.normals.len(), n - 1);
+        for ns in &mesh.normals {
+            assert!(ns.iter().all(|&n| (length(n) - 1.0).abs() < 1e-3));
         }
     }
 

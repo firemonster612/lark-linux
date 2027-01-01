@@ -14,7 +14,27 @@ use super::*;
 mod apps;
 pub(super) use apps::Application;
 
+pub(super) const FOLDER_TYPE: &str = "inode/directory";
+
 impl Browser {
+    /// The MIME types of the selected items, each once, in display order.
+    pub(super) fn selected_types(&self) -> Vec<&'static str> {
+        let mut types = Vec::new();
+        for entry in self.pane.selected_entries() {
+            let mime = if entry.is_dir {
+                FOLDER_TYPE
+            } else {
+                mime_guess::from_path(&entry.path)
+                    .first_raw()
+                    .unwrap_or("application/octet-stream")
+            };
+            if !types.contains(&mime) {
+                types.push(mime);
+            }
+        }
+        types
+    }
+
     /// Opens `dir` in a new Lark process.
     pub(in crate::ui) fn open_window(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         self.launch(
@@ -31,11 +51,11 @@ impl Browser {
     pub(super) fn load_open_with(
         &mut self,
         focus: FocusHandle,
-        paths: Vec<PathBuf>,
+        types: Vec<&'static str>,
         cx: &mut Context<Self>,
     ) {
         self.run(
-            move || apps::discover(&paths),
+            move || apps::discover(&types),
             move |this, apps, cx| {
                 let Some(menu) = this.menu.as_mut().filter(|m| m.focus == focus) else {
                     return;

@@ -80,46 +80,40 @@ fn association_files(env: &Terminals) -> Vec<GenericEntry> {
         .collect()
 }
 
-pub(super) fn discover(paths: &[PathBuf]) -> Vec<Application> {
-    let env = Terminals::from_env();
-    let mut types = Vec::new();
-    for path in paths {
-        let mime = if path.is_dir() {
-            "inode/directory"
-        } else {
-            mime_guess::from_path(path)
-                .first_raw()
-                .unwrap_or("application/octet-stream")
-        };
-        if !types.contains(&mime) {
-            types.push(mime);
-        }
-    }
+/// Blocking: the applications that open every type in `types`.
+pub(super) fn discover(types: &[&str]) -> Vec<Application> {
     let Some(first) = types.first() else {
         return Vec::new();
     };
+    let env = Terminals::from_env();
     let files = association_files(&env);
     let mut associations: Vec<_> = types
         .iter()
         .map(|m| Associations::read(&files, m))
         .collect();
-    // Plasma may choose an implicit default even without a mimeapps.list.
-    if let Ok(out) = Command::new("xdg-mime")
-        .args(["query", "default", first])
-        .output()
-    {
-        if let Some(id) = String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .strip_suffix(".desktop")
-        {
-            if out.status.success() && !associations[0].removed.contains(id) {
-                associations[0].preferred.insert(0, id.into());
-            }
-        }
-    }
     let locales = xdg::get_languages_from_env();
     let entries = xdg::desktop_entries(&locales);
-    matching(&entries, &locales, &types, &associations, &env)
+    let apps = matching(&entries, &locales, types, &associations, &env);
+    if apps.first().is_some_and(|app| app.default) {
+        return apps;
+    }
+    // Plasma may choose an implicit default even without a mimeapps.list.
+    let implicit = Command::new("xdg-mime")
+        .args(["query", "default", first])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
+    match implicit
+        .as_deref()
+        .and_then(|id| id.strip_suffix(".desktop"))
+    {
+        Some(id) if !associations[0].removed.contains(id) => {
+            associations[0].preferred.insert(0, id.into());
+            matching(&entries, &locales, types, &associations, &env)
+        }
+        _ => apps,
+    }
 }
 
 fn matching(
@@ -196,14 +190,21 @@ fn matching(
 }
 
 impl Application {
-    // Split Exec before expanding fields, so no filename is ever reparsed.
-    // Lowercase codes run one process for each selected file.
-    fn commands(&self, paths: &[PathBuf]) -> io::Result<Vec<Vec<OsString>>> {
-        let single = self.words.iter().any(|word| {
+    /// Lowercase codes run one process for each selected file.
+    pub(in crate::ui::menu) fn takes_one_file(&self) -> bool {
+        self.words.iter().any(|word| {
             word.split("%%")
                 .any(|part| part.contains("%f") || part.contains("%u"))
-        });
-        let size = if single { 1 } else { paths.len().max(1) };
+        })
+    }
+
+    // Split Exec before expanding fields, so no filename is ever reparsed.
+    fn commands(&self, paths: &[PathBuf]) -> io::Result<Vec<Vec<OsString>>> {
+        let size = if self.takes_one_file() {
+            1
+        } else {
+            paths.len().max(1)
+        };
         paths
             .chunks(size)
             .map(|files| {
@@ -310,11 +311,11 @@ mod tests {
     fn exec_single_and_list_fields_quote_paths_and_escape_urls() {
         let paths = [PathBuf::from("/a b#1"), PathBuf::from("/$(echo) 'c'")];
         for field in ["%f", "%F", "%u", "%U"] {
-            let commands = app(&format!(r#""/a viewer" "--mode=two words" {field}"#))
-                .commands(&paths)
-                .unwrap();
+            let app = app(&format!(r#""/a viewer" "--mode=two words" {field}"#));
+            let commands = app.commands(&paths).unwrap();
             let single = matches!(field, "%f" | "%u");
             assert_eq!(commands.len(), if single { 2 } else { 1 });
+            assert_eq!(app.takes_one_file(), single);
             assert_eq!(commands[0][0], "/a viewer");
             assert_eq!(commands[0][1], "--mode=two words");
             let args: Vec<_> = commands.iter().flat_map(|c| &c[2..]).collect();

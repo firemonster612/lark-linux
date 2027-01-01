@@ -5,41 +5,51 @@ use super::*;
 use crate::browse::session::Geometry;
 use crate::ui::{actions, frame, menu::TextMenu, regions, window_options};
 use gpui::{
-    rgb, Action, AnyWindowHandle, Div, KeyUpEvent, MouseButton, MouseDownEvent, Stateful,
-    Subscription, WeakEntity, WindowBackgroundAppearance, WindowKind, WindowOptions,
+    Action, AnyWindowHandle, Div, KeyUpEvent, MouseButton, MouseDownEvent, Stateful, Subscription,
+    WeakEntity, WindowBackgroundAppearance, WindowKind, WindowOptions,
 };
 
+/// Around the frame, and around the window controls above it.
+const INSET: f32 = 12.;
 /// The drag strip along the top, which holds the window controls.
-const STRIP: f32 = 36.;
-const CAPTION: f32 = 92.;
-const TOOLS: f32 = 76.;
+const STRIP: f32 = 42.;
+/// The line under the frame: the name, its facts, Previous and Next.
+const CAPTION: f32 = 42.;
+/// The two rows of markup tools over a photo.
+const TOOLS: f32 = 72.;
+/// A file without a picture shows its icon at this size.
+const ICON: f32 = 200.;
+/// How far a new file slides in from the side it was stepped to.
+const SLIDE: f32 = 16.;
+/// How much of it shows at once, so a step never blinks.
+const FAINT: f32 = 0.35;
 
-/// The picture's place in a `w`x`h` window, above its caption.
-fn contain((w, h): (f32, f32), aspect: Option<f32>, editing: bool) -> Rect {
-    let extra = if editing { TOOLS } else { 0. };
-    let room = (h - CAPTION - 72. - extra).max(1.);
-    let max_w = (w - 64.).max(1.);
-    let (width, height) = if let Some(r) = aspect {
-        (max_w.min(room * r), room.min(max_w / r))
-    } else {
-        let side = max_w.min(room).min(200.);
-        (side, side)
-    };
+/// What a viewer can fill in a `w`x`h` window, with `tools` px of markup
+/// tools over it.
+fn room((w, h): (f32, f32), tools: f32) -> Rect {
     Rect {
-        x: (w - width) / 2.,
-        y: extra + ((h - extra - height - CAPTION) / 2.).max(40.),
+        x: INSET,
+        y: STRIP + tools,
+        width: (w - 2. * INSET).max(1.),
+        height: (h - STRIP - tools - CAPTION).max(1.),
+    }
+}
+
+fn centered(room: Rect, width: f32, height: f32) -> Rect {
+    Rect {
+        x: room.x + (room.width - width) / 2.,
+        y: room.y + (room.height - height) / 2.,
         width,
         height,
     }
 }
 
-fn viewer_area((w, h): (f32, f32)) -> Rect {
-    Rect {
-        x: 24.,
-        y: 48.,
-        width: (w - 48.).max(1.),
-        height: (h - 48. - 124.).max(1.),
-    }
+/// The largest frame in `room` for a picture of `aspect` above a `bar` px
+/// tall bar.
+fn fitted(room: Rect, aspect: f32, bar: f32) -> Rect {
+    let most = (room.height - bar).max(1.);
+    let width = room.width.min(most * aspect);
+    centered(room, width, width / aspect + bar)
 }
 
 pub(super) fn open(window: &Window, cx: &mut Context<Browser>) {
@@ -242,7 +252,8 @@ impl Render for PreviewWindow {
             return div().into_any_element();
         };
         let (panel, menu, title, theme) = browser.update(cx, |browser, cx| {
-            browser.sync_preview(window, cx);
+            browser.sync_preview(cx);
+            browser.preview.apply_theme(&browser.theme, cx);
             let panel = browser.render_preview(window, cx);
             let menu = browser.render_menu(window, cx);
             let title = browser.preview.shown.as_ref().map(|s| &s.entry.name);
@@ -271,7 +282,7 @@ impl Render for PreviewWindow {
                         div()
                             .absolute()
                             .right(px(6.))
-                            .top(px(6.))
+                            .top(px((STRIP - BUTTON) / 2.))
                             .child(frame::controls(window, &theme)),
                     ),
             )
@@ -294,8 +305,11 @@ impl Render for PreviewWindow {
 impl Browser {
     fn render_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let photo = self.preview.view::<photo::Photo>();
+        let player = self.preview.view::<player::Player>();
+        let kind = self.preview.viewer.as_ref().map(|slot| slot.key.viewer);
         let focused = self.preview.focus.is_focused(window);
-        let editing = photo.is_some() && (focused || self.preview.mark_up.is_some());
+        // By kind, so the next photo takes the same room before it loads.
+        let marking = kind == Some(Viewer::Photo) && (focused || self.preview.mark_up.is_some());
         if focused && photo.is_some() {
             self.preview.mark_up = None;
         }
@@ -304,14 +318,51 @@ impl Browser {
             return panel.track_focus(&self.preview.focus);
         };
         let entry = &s.entry;
-        let dimensions = self.details(&s).and_then(|d| d.dimensions).or_else(|| {
-            let thumb = self.thumbs.get(&entry.path, entry.modified)?;
-            Some((thumb.width, thumb.height))
-        });
+        let dimensions = photo
+            .as_ref()
+            .and_then(|photo| photo.read(cx).image_size())
+            .or_else(|| player.as_ref()?.read(cx).frame_size())
+            .or_else(|| self.details(&s)?.dimensions)
+            .or_else(|| {
+                let thumb = self.thumbs.get(&entry.path, entry.modified)?;
+                Some((thumb.width, thumb.height))
+            });
         let aspect = dimensions.map(|(w, h)| w.max(1) as f32 / h.max(1) as f32);
         let size = window.viewport_size();
-        let area = (size.width.into(), size.height.into());
-        let art = contain(area, aspect, editing);
+        let area: (f32, f32) = (size.width.into(), size.height.into());
+        self.preview.screen_px = (area.0.max(area.1) * window.scale_factor()).ceil() as u32;
+        let room = room(area, if marking { TOOLS } else { 0. });
+        let bar = if kind == Some(Viewer::Player) {
+            BAR_H
+        } else {
+            0.
+        };
+        let picture = aspect.map(|aspect| fitted(room, aspect, bar));
+        let art = picture.map_or_else(
+            || {
+                let side = room.width.min(room.height).min(ICON);
+                centered(room, side, side)
+            },
+            |frame| Rect {
+                height: frame.height - bar,
+                ..frame
+            },
+        );
+        let stage = match kind {
+            Some(Viewer::Photo) => art,
+            Some(Viewer::Player) => picture.map_or(room, |frame| {
+                let Some(player) = &player else {
+                    return frame;
+                };
+                let width = player.update(cx, |p, _| {
+                    let width = frame.width.max(p.min_width().min(room.width));
+                    p.pillared = width > frame.width;
+                    width
+                });
+                centered(room, width, frame.height)
+            }),
+            _ => room,
+        };
         let view = self.preview.viewer.as_ref().and_then(|v| v.view.clone());
         let text = match self.details(&s).map(|d| &d.body) {
             Some(Body::Text(lines) | Body::Hex(lines)) if self.preview.viewer.is_none() => {
@@ -319,64 +370,61 @@ impl Browser {
             }
             _ => None,
         };
-        let stage = if (view.is_some() && photo.is_none()) || text.is_some() {
-            viewer_area(area)
-        } else {
-            art
-        };
-        let caption = stage.y + stage.height + 22.;
-        let spring = self
-            .preview
-            .caption
-            .get_or_insert_with(|| Spring::new(caption));
-        spring.set(caption);
-        let top = spring.tick(window, cx);
-        let mut panel = panel.child(self.caption(&s, top, cx));
         if let Some(photo) = &photo {
-            // A loaded photo already owns its RenderImage. Paint it in place
-            // of the print without layering two shadows.
+            // A loaded photo already owns its RenderImage, so it takes the
+            // thumbnail's place at once.
             if !photo.read(cx).loading() {
                 self.preview.arrival = Presence::shown();
             }
-        } else if view.is_some() || text.is_some() {
+        } else if (view.is_some() || text.is_some())
+            && !player.is_some_and(|player| player.read(cx).loading())
+        {
             self.preview.arrival.show();
         }
         let opacity = self.preview.arrival.tick(window, cx).unwrap_or_default();
-        if opacity < 1. {
-            panel = panel.child(
-                positioned(art)
-                    .opacity(1. - opacity)
-                    .child(self.still(entry, art))
-                    .children(self.plain_picture(&s)),
-            );
-        }
+        let entered = self.preview.entrance.tick(window, cx).unwrap_or_default();
+        let still = (opacity < 1.).then(|| {
+            positioned(art)
+                .opacity(1. - opacity)
+                .child(self.still(entry, art))
+                .children(self.plain_picture(&s))
+        });
         let content = view.map(IntoElement::into_any_element).or_else(|| {
             let lines = text?;
             Some(text_block(lines, &self.theme, stage.width, stage.height).into_any_element())
         });
-        let Some(content) = content.filter(|_| self.preview.arrival.is_shown()) else {
-            return panel.track_focus(&self.preview.focus);
-        };
-        panel = panel.child(
+        let content = content.filter(|_| self.preview.arrival.is_shown());
+        let framed = content.is_some();
+        let content = content.map(|content| {
             positioned(stage)
                 .opacity(opacity)
-                .rounded(px(2.))
-                .shadow(surface::print(&self.theme))
+                .rounded(px(FRAME_R))
+                .shadow(vec![surface::ring(self.theme.line, 1.)])
                 .overflow_hidden()
-                .child(content),
+                .child(content)
+        });
+        let panel = panel.child(self.caption(&s, cx)).child(
+            div()
+                .absolute()
+                .top_0()
+                .left(px(self.preview.side * SLIDE * (1. - entered)))
+                .size_full()
+                .opacity(FAINT + (1. - FAINT) * entered)
+                .children(still)
+                .children(content),
         );
-        let Some(photo) = photo else {
+        let Some(photo) = photo.filter(|_| framed) else {
             return panel.track_focus(&self.preview.focus);
         };
         // The photo tracks the viewer's focus itself.
-        panel.when(editing, |panel| {
+        panel.when(marking, |panel| {
             panel.child(
                 div()
                     .absolute()
-                    .left(px(8.))
-                    .right(px(8.))
-                    .top(px(stage.y - TOOLS - 4.))
-                    .child(photo.update(cx, |photo, cx| photo.toolbar(cx))),
+                    .left(px(INSET))
+                    .right(px(INSET))
+                    .top(px(STRIP))
+                    .child(photo.update(cx, |photo, cx| photo.toolbar(room.width, cx))),
             )
         })
     }
@@ -406,18 +454,21 @@ impl Browser {
     /// The thumbnail or icon, until the viewer is ready.
     fn still(&self, entry: &Entry, rect: Rect) -> AnyElement {
         if let Some(thumb) = self.thumbs.get(&entry.path, entry.modified) {
-            return print(rect.width, rect.height, &self.theme)
+            return div()
+                .size_full()
+                .rounded(px(FRAME_R))
+                .shadow(vec![surface::ring(self.theme.line, 1.)])
                 .image_cache(self.preview.cache.clone())
                 .child(
                     img(thumb.png.clone())
                         .size_full()
-                        .rounded(px(2.))
+                        .rounded(px(FRAME_R))
                         .object_fit(ObjectFit::Fill),
                 )
                 .into_any_element();
         }
         let side = rect.width.min(rect.height);
-        self.entry_art(entry, side, crate::ui::widgets::ArtStyle::Small)
+        self.entry_art(entry, side)
     }
 
     fn plain_picture(&self, subject: &Subject) -> Option<Div> {
@@ -432,33 +483,27 @@ impl Browser {
                 .child(
                     img(png.clone())
                         .size_full()
-                        .rounded(px(2.))
+                        .rounded(px(FRAME_R))
                         .object_fit(ObjectFit::Contain),
                 ),
         )
     }
 
-    fn caption(&self, s: &Subject, top: f32, cx: &mut Context<Self>) -> Div {
+    /// The line under the frame: the name and its facts from the left edge,
+    /// Previous and Next at the right.
+    fn caption(&self, s: &Subject, cx: &mut Context<Self>) -> Div {
         let t = &self.theme;
         let (at, count) = self.preview_place();
         let details = self.details(s);
         let size = details
             .and_then(|d| d.dimensions)
             .map(|(w, h)| format!("{w} × {h}"));
-        let tags = self.saved.settings.tags(&s.entry.path).map(|tag| {
-            div()
-                .size(px(9.))
-                .mx(px(2.))
-                .rounded_full()
-                .bg(rgb(tag.color()))
-        });
+        let tags = self.tag_dots(&s.entry.path);
         let step = |icon, label, delta, cx: &mut Context<Self>| {
-            chrome::tool(icon, label, count > 1, self).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    window.focus(&this.preview.window_focus);
-                    this.move_preview(delta, false, cx);
-                },
-            ))
+            chrome::tool(icon, label, count > 1, self).on_click(
+                // The press gave the viewer the keyboard, and it stays there.
+                cx.listener(move |this, _, _, cx| this.move_preview(delta, false, cx)),
+            )
         };
         let note = match details.map(|d| &d.body) {
             Some(Body::Failed(note)) if self.preview.viewer.is_none() => Some(*note),
@@ -466,73 +511,54 @@ impl Browser {
         };
         div()
             .absolute()
-            .top(px(top))
-            .left(px(20.))
-            .right(px(20.))
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .h(px(CAPTION))
+            // The glyph in Next ends under the frame's edge.
+            .pl(px(INSET))
+            .pr(px(INSET - 7.))
             .flex()
-            .flex_col()
             .items_center()
+            .gap(px(12.))
+            .text_size(px(12.))
             .text_color(t.fg2)
+            .whitespace_nowrap()
             .child(
                 div()
-                    .max_w_full()
+                    .min_w_0()
                     .truncate()
                     .font_weight(FontWeight(650.))
-                    .text_size(px(15.))
-                    .line_height(px(20.))
+                    .text_size(px(13.5))
                     .text_color(t.fg)
                     .child(body_text("caption-name", s.entry.name.clone(), t)),
             )
             .child(
                 div()
-                    .mt(px(5.))
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .justify_center()
-                    .gap(px(18.))
-                    .text_size(px(12.5))
-                    .line_height(px(18.))
-                    .whitespace_nowrap()
+                    .gap(px(12.))
                     .children(size.map(|s| body_text("dimensions", s, t)))
                     .child(body_text("amount", s.amount(), t))
-                    .when(
-                        self.saved.settings.tags(&s.entry.path).next().is_some(),
-                        |d| d.child(div().flex().items_center().children(tags)),
-                    ),
+                    .children(tags)
+                    .children(note.map(|note| body_text("failure", note, t))),
             )
+            .child(div().flex_1())
             .child(
                 div()
-                    .mt(px(10.))
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .gap(px(8.))
-                    .text_size(px(12.))
+                    .gap(px(4.))
                     .child(step("back", "Previous", -1, cx))
                     .when(count > 0, |d| {
                         d.child(body_text("position", format!("{at} of {count}"), t))
                     })
                     .child(step("forward", "Next", 1, cx)),
             )
-            .children(note.map(|note| {
-                div()
-                    .text_size(px(12.))
-                    .child(body_text("failure", note, t))
-            }))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn print_and_caption_fit_the_window() {
-        let area = (900., 640.);
-        let landscape = contain(area, Some(1.5), false);
-        assert_eq!((landscape.width, landscape.height), (714., 476.));
-        assert_eq!(landscape.x * 2. + landscape.width, 900.);
-        assert_eq!(landscape.y, 40.);
-        assert_eq!(contain(area, Some(0.5), false).height, 476.);
-        assert_eq!(contain(area, Some(0.5), true).y, 40. + TOOLS);
-        assert_eq!(contain(area, None, false).width, 200.);
-    }
-}
+mod tests;

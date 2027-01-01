@@ -1,17 +1,23 @@
 use super::copy::{copy_top, remove_sources, tree_size, Progress};
-use super::transfer::{transfer, Expected, Step};
+use super::transfer::{Expected, Step};
 use super::trash::trash_checked_with_home;
 use super::*;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::slice::from_ref;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-/// A cancel flag that is never set.
-static GO: AtomicBool = AtomicBool::new(false);
+fn transfer(
+    sources: &[PathBuf],
+    dest: &Path,
+    cut: bool,
+    control: &Control,
+    progress: impl FnMut(u64, u64),
+) -> Batch {
+    transfer_tracked(sources, dest, cut, None, control, progress).0
+}
 
 thread_local! {
     /// Paths under this folder count as FUSE on this thread.
@@ -86,8 +92,20 @@ fn only_failure(batch: Batch) -> Failure {
 fn copy_into_same_folder_numbers_names() {
     let s = tmp();
     let a = s.write("a.txt", "A");
-    let first = ok(transfer(from_ref(&a), &s.0, false, &GO, |_, _| {}));
-    let second = ok(transfer(from_ref(&a), &s.0, false, &GO, |_, _| {}));
+    let first = ok(transfer(
+        from_ref(&a),
+        &s.0,
+        false,
+        &Control::default(),
+        |_, _| {},
+    ));
+    let second = ok(transfer(
+        from_ref(&a),
+        &s.0,
+        false,
+        &Control::default(),
+        |_, _| {},
+    ));
     assert_eq!(first, [s.path("a (1).txt")]);
     assert_eq!(second, [s.path("a (2).txt")]);
     assert_eq!(read(&a), "A");
@@ -118,7 +136,7 @@ fn cancelled_size_scan_stops_before_measuring_a_tree() {
     s.write("src/sub/file", "contents");
     let control = Control::default();
     control.cancel();
-    assert_eq!(tree_size(&s.path("src"), (&control).into()), None);
+    assert_eq!(tree_size(&s.path("src"), &control), None);
 }
 
 #[test]
@@ -133,7 +151,7 @@ fn copy_folder_keeps_symlinks_and_reports_bytes() {
         &[s.path("src")],
         &s.path("dest"),
         false,
-        &GO,
+        &Control::default(),
         |d, t| last = (d, t),
     ));
     assert_eq!(out, [s.path("dest/src")]);
@@ -150,18 +168,34 @@ fn copy_folder_keeps_symlinks_and_reports_bytes() {
 fn refuses_copy_or_move_into_itself() {
     let s = tmp();
     s.write("d/inner/f", "f");
-    for cut in [false, true] {
+    for (cut, says) in [
+        (
+            false,
+            "Can't copy “d” into itself. Choose a different folder.",
+        ),
+        (
+            true,
+            "Can't move “d” into itself. Choose a different folder.",
+        ),
+    ] {
         let e = only_failure(transfer(
             &[s.path("d")],
             &s.path("d/inner"),
             cut,
-            &GO,
+            &Control::default(),
             |_, _| {},
         ))
         .error;
-        assert!(e.contains("into itself"), "{e}");
-        let e = only_failure(transfer(&[s.path("d")], &s.path("d"), cut, &GO, |_, _| {})).error;
-        assert!(e.contains("into itself"), "{e}");
+        assert_eq!(e, says);
+        let e = only_failure(transfer(
+            &[s.path("d")],
+            &s.path("d"),
+            cut,
+            &Control::default(),
+            |_, _| {},
+        ))
+        .error;
+        assert_eq!(e, says);
     }
     assert_eq!(fs::read_dir(s.path("d/inner")).unwrap().count(), 1);
 }
@@ -177,7 +211,7 @@ fn mixed_move_keeps_successes_and_renames_without_counting_bytes() {
         &[a.clone(), missing.clone(), d.clone()],
         &s.path("d/inner"),
         true,
-        &GO,
+        &Control::default(),
         |done, total| reports.push((done, total)),
     );
     assert_eq!(out.done, [(a, s.path("d/inner/a.txt"))]);
@@ -195,7 +229,7 @@ fn move_never_overwrites() {
         from_ref(&src),
         &s.path("dest"),
         true,
-        &GO,
+        &Control::default(),
         |_, _| {},
     ));
     assert_eq!(out, [s.path("dest/a (1).txt")]);
@@ -220,9 +254,13 @@ fn move_across_filesystems_copies_then_removes() {
     other.write("d/f.txt", "f");
     symlink("f.txt", other.path("d/link")).unwrap();
     let mut last = (0, 0);
-    let out = ok(transfer(&[other.path("d")], &s.0, true, &GO, |d, t| {
-        last = (d, t)
-    }));
+    let out = ok(transfer(
+        &[other.path("d")],
+        &s.0,
+        true,
+        &Control::default(),
+        |d, t| last = (d, t),
+    ));
     assert_eq!(last, (1, 1));
     assert_eq!(read(&out[0].join("f.txt")), "f");
     assert!(fs::symlink_metadata(out[0].join("link"))
@@ -238,12 +276,18 @@ fn move_across_filesystems_keeps_a_source_replaced_during_progress() {
         return;
     };
     let src = other.write("a.txt", "old");
-    let f = only_failure(transfer(from_ref(&src), &s.0, true, &GO, |done, total| {
-        if done == total {
-            fs::remove_file(&src).unwrap();
-            fs::write(&src, "new").unwrap();
-        }
-    }));
+    let f = only_failure(transfer(
+        from_ref(&src),
+        &s.0,
+        true,
+        &Control::default(),
+        |done, total| {
+            if done == total {
+                fs::remove_file(&src).unwrap();
+                fs::write(&src, "new").unwrap();
+            }
+        },
+    ));
     assert!(
         f.error.contains("left items") && f.error.contains("a.txt"),
         "{}",
@@ -268,12 +312,18 @@ fn move_across_filesystems_never_loses_a_source_to_a_destination_made_during_pro
         }
         let src = other.write("a.txt", "original");
         let taken = dest.join("a.txt");
-        let out = ok(transfer(from_ref(&src), &dest, true, &GO, |done, total| {
-            if done == total {
-                let _ = fs::remove_file(&taken);
-                fs::write(&taken, "replacement").unwrap();
-            }
-        }));
+        let out = ok(transfer(
+            from_ref(&src),
+            &dest,
+            true,
+            &Control::default(),
+            |done, total| {
+                if done == total {
+                    let _ = fs::remove_file(&taken);
+                    fs::write(&taken, "replacement").unwrap();
+                }
+            },
+        ));
         assert_eq!(out, [dest.join("a (1).txt")]);
         assert_eq!(read(&out[0]), "original");
         assert_eq!(read(&taken), "replacement");
@@ -299,7 +349,7 @@ fn move_across_filesystems_keeps_changed_and_new_files_in_a_folder() {
         &[other.path("d")],
         &s.0,
         true,
-        &GO,
+        &Control::default(),
         |done, total| {
             if done == total {
                 fs::remove_file(&kept).unwrap();
@@ -326,7 +376,7 @@ fn removing_sources_keeps_those_whose_copy_changed() {
     let mut progress = Progress {
         done: 0,
         total: 2,
-        gate: (&GO).into(),
+        control: &Control::default(),
         report: &mut report,
     };
     let (src, dest) = (s.path("src"), s.path("dest"));
@@ -354,7 +404,7 @@ fn cancel_keeps_finished_items_and_leaves_no_partial_copy() {
     let c = s.write("src/c", "cccc");
     let dest = s.path("dest");
     fs::create_dir(&dest).unwrap();
-    let cancel = AtomicBool::new(false);
+    let cancel = Control::default();
     // Cancel halfway through the second file's bytes.
     let out = transfer(
         &[a.clone(), b.clone(), c.clone()],
@@ -363,7 +413,7 @@ fn cancel_keeps_finished_items_and_leaves_no_partial_copy() {
         &cancel,
         |done, _| {
             if done >= 6 {
-                cancel.store(true, Ordering::Relaxed);
+                cancel.cancel();
             }
         },
     );
@@ -394,10 +444,10 @@ fn cancelled_tree_copy_cleans_up_read_only_folders() {
         fs::set_permissions(folder, read_only.clone()).unwrap();
     }
 
-    let cancel = AtomicBool::new(false);
+    let cancel = Control::default();
     let out = transfer(from_ref(&src), &dest, false, &cancel, |done, _| {
         if done > 4 {
-            cancel.store(true, Ordering::Relaxed);
+            cancel.cancel();
         }
     });
 
@@ -421,10 +471,10 @@ fn cancelled_move_across_filesystems_keeps_the_source_whole() {
     };
     other.write("d/a", "aaaa");
     other.write("d/b", "bbbb");
-    let cancel = AtomicBool::new(false);
+    let cancel = Control::default();
     let out = transfer(&[other.path("d")], &s.0, true, &cancel, |done, _| {
         if done >= 2 {
-            cancel.store(true, Ordering::Relaxed);
+            cancel.cancel();
         }
     });
     assert_eq!((out.done, out.failed), (vec![], vec![]));
@@ -576,7 +626,7 @@ fn copy_and_move_broken_symlinks_as_links() {
         from_ref(&link),
         &s.path("dest"),
         false,
-        &GO,
+        &Control::default(),
         |_, _| {},
     ));
     assert_eq!(copied, [s.path("dest/link")]);
@@ -584,7 +634,7 @@ fn copy_and_move_broken_symlinks_as_links() {
         from_ref(&link),
         &s.path("dest"),
         true,
-        &GO,
+        &Control::default(),
         |_, _| {},
     ));
     assert_eq!(moved, [s.path("dest/link (1)")]);
@@ -714,11 +764,7 @@ fn taken_names_wait_for_a_choice_to_skip_or_keep_both() {
             let worker =
                 scope.spawn(|| transfer_tracked(&sources, &dest, cut, None, &control, |_, _| {}));
             wait_for(&control, || control.taken().is_some());
-            let taken = Taken {
-                first: "a".into(),
-                count: 1,
-            };
-            assert_eq!(control.taken(), Some(taken));
+            assert_eq!(control.taken().as_ref(), Some(&old));
             assert!(a.exists() && b.exists() && !dest.join("b").exists());
             control.choose_for(choice, true);
             worker.join().unwrap()
@@ -791,7 +837,7 @@ fn copy_onto_fuse_fills_the_final_name_without_staging() {
         &[big.clone(), s.path("src/dir")],
         &dest,
         false,
-        &GO,
+        &Control::default(),
         |done, _| {
             assert!(!dest.join(".lark-partial").exists());
             if done == 1 << 20 {
@@ -847,7 +893,13 @@ fn copy_onto_fuse_numbers_or_skips_taken_names() {
     let a = s.write("a.txt", "A");
     let _fuse = fake_fuse(&s.0);
     assert_eq!(
-        ok(transfer(from_ref(&a), &s.0, false, &GO, |_, _| {})),
+        ok(transfer(
+            from_ref(&a),
+            &s.0,
+            false,
+            &Control::default(),
+            |_, _| {}
+        )),
         [s.path("a (1).txt")]
     );
 }
@@ -865,10 +917,10 @@ fn cancelled_copy_onto_fuse_removes_only_what_it_made() {
     let dest = s.path("dest");
     let _fuse = fake_fuse(&dest);
     for (src, at) in [(s.path("src"), 5), (big.clone(), 1 << 20)] {
-        let cancel = AtomicBool::new(false);
+        let cancel = Control::default();
         let out = transfer(from_ref(&src), &dest, false, &cancel, |done, _| {
             if done >= at {
-                cancel.store(true, Ordering::Relaxed);
+                cancel.cancel();
             }
         });
         assert_eq!(
@@ -903,7 +955,13 @@ fn moves_onto_or_off_fuse_keep_the_original_and_say_why() {
     let remote = other.write("remote/g", "g");
     let _fuse = fake_fuse(&other.0);
     for (src, dest) in [(&local, other.path("remote")), (&remote, s.path("local"))] {
-        let failure = only_failure(transfer(from_ref(src), &dest, true, &GO, |_, _| {}));
+        let failure = only_failure(transfer(
+            from_ref(src),
+            &dest,
+            true,
+            &Control::default(),
+            |_, _| {},
+        ));
         assert!(failure.error.contains("not supported"), "{}", failure.error);
         assert_eq!(failure.copy, None);
     }

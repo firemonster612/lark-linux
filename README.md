@@ -119,6 +119,7 @@ These are the defaults. Settings → Shortcuts changes any of them; menus and th
 | Open selection, preview, dismiss | Enter, Space, Esc |
 | Open a folder in a second tile | Ctrl+Enter |
 | Step through a preview, focus the viewer | Left or Right, F6 |
+| Properties | Alt+Enter |
 | Icons, list, columns | Ctrl+1, Ctrl+2, Ctrl+3 |
 | Back, forward, parent folder | Alt+Left or Backspace, Alt+Right, Alt+Up |
 | Edit location, find, show hidden files | Ctrl+L, type or Ctrl+F, Ctrl+H |
@@ -153,13 +154,13 @@ Close a new desk to return to the one you opened it from. If you have switched d
 
 Desks come back when Lark starts again, with their folders, selection, scroll position, split and open details and queue. Lark also restores the window size and maximized state. Close a window while another stays open to remove it from the saved session. A folder that has gone opens at its nearest parent. `lark FOLDER` opens that folder on a new desk beside them. Turn this off with **Reopen desks from last time** in Settings → General.
 
-A desk holds up to four tiles: one or two folders, details and the transfer queue. Drag the gap between tiles to resize them. F3, Ctrl+Enter on a folder or **Open beside** opens a second folder tile, and **Close tile** in its header closes it. Each folder tile has its own history, selection and filter.
+A desk holds up to four tiles: one or two folders, details and the transfer queue. Drag the gap between tiles to resize them. F3, Ctrl+Enter on a folder or **Open beside** opens a second folder tile. **Close tile** in its header closes it, and **Open beside** or F3 in the other tile does too. Each folder tile has its own history, selection and filter.
 
 A folder tile's header shows Back, the folder's location, the tile's tools and a count. Click a folder in the location to open it. Click the current folder or blank space beside it, or press Ctrl+L, to type a path. Right-click a folder in the location for actions on that folder. Every menu row starts with its icon from your icon theme, the same icon the command has in the find field. The tools switch between icons and list, open sort and view options (where columns live), open a folder beside, and show details. With items selected, the count shows their number and total size, and clicking it opens their menu. Sizes use decimal units across the window.
 
 The places column lists favorites, drives, devices, cloud accounts and servers, saved searches, then the tag dots and Trash, with space between the groups. Each drive shows a ring of used space and how much of it is used, such as "412 of 1000 GB"; hover it for the free space. Trash shows how many items it holds.
 
-A selected icon gets an outline and its name in inverted colors. In the list and columns the whole row inverts. Long names are cut in the middle and keep their extension; hover one to see the whole name. Folders show how many items they hold and files their size.
+Selected files sit on a gray plate in every view. Long names are cut in the middle and keep their extension; hover one to see the whole name. Folders show how many items they hold and files their size.
 
 In the list view, drag a column header's left edge to resize it, drag a header onto another to move it, and right-click the header row to show or hide columns such as Type, Created, Accessed, Permissions, Owner and Tags. Search results, tags and Recent also offer Path. With **Remember view per folder** on, each folder keeps its own columns.
 
@@ -171,9 +172,9 @@ To copy a path from Properties or text from a dialog, notice, preview or details
 
 ## Opening files in another app
 
-Right-click a selection and hover over **Open with**, click it or press Right. The submenu lists up to eight apps that can open every selected type. The default comes first. Choose **Other application…** for the desktop chooser. It asks once per file. Without the portal Lark tries the KDE chooser, then the desktop default. For folders and supported archives, Enter browses inside Lark and a separate row opens the desktop app.
+Right-click a selection and hover over **Open with**, click it or press Right. The submenu lists up to eight apps that can open every selected type. The default comes first. An app that opens one file at a time asks before it starts more than five times. Choose **Other application…** for the desktop chooser. It asks once per file. Without the portal Lark tries the KDE chooser, then the desktop default. For folders and supported archives, Enter browses inside Lark and a separate row opens the desktop app.
 
-The icon tiles at the top of item and background menus show their names and shortcuts on hover. Use Left and Right to move across the tiles and Up and Down to switch rows. Hold Shift to move files to the other tile instead of copying them.
+The icon tiles at the top of item and background menus show their shortcuts on hover. Use Left and Right to move across the tiles and Up and Down to switch rows. Hold Shift to move files to the other tile instead of copying them.
 
 - **Copy as** copies paths, names, shell-quoted paths or file URIs. **Show link target** opens the linked file's folder and selects it. **Forget** removes an item from Recent.
 - **Move to new folder** moves several selected files into a newly named folder and opens inline rename. The Undo tile on the background menu shows the action Ctrl+Z will take back.
@@ -182,9 +183,9 @@ The icon tiles at the top of item and background menus show their names and shor
 
 ## Finding files
 
-Start typing in a folder, or press Ctrl+F, to open the find field over the top strip. The folder filters to names containing the text as you type, and the list below offers matching files in the folder, folders to go to, **Search everywhere** for filenames below Home, and commands such as New folder or Show hidden files with their shortcuts. Type a path starting with `/` or `~` to jump to a folder. Up and Down pick a result and Enter runs it. Picking a file in **Search everywhere** keeps those results visible. Enter with nothing picked keeps the filter. Escape closes the field and restores the selection, its lead and range anchor, and the scroll position.
+Start typing in a folder, or press Ctrl+F, to open the find field over the top strip. The folder filters to names containing the text as you type, and the list below offers matching files in the folder, folders to go to, **Search all of Home** for filenames, and commands such as New folder or Show hidden files with their shortcuts. Type a path starting with `/` or `~` to jump to a folder. Up and Down pick a result and Enter runs it. Picking a file in a search of Home keeps those results visible. Enter with nothing picked keeps the filter. Escape closes the field and restores the selection, its lead and range anchor, and the scroll position.
 
-**Find files with more options** in the field, Ctrl+Shift+F or **More filters** on a search opens Find Files, which matches part of the name, a filename glob, kind, tags, size, modification dates and text in the first 256 KiB of each file. Name, glob and text ignore case. A file must match every field you fill in, and every tag you pick. Tab and Shift+Tab move between fields, Enter searches and Escape closes. It searches this folder, its subfolders or all of Home. It skips hidden files and folders unless hidden files are shown, and it doesn't follow symlinked folders. Give a search a name to save it in the places column.
+**Find files with more options** in the field, Ctrl+Shift+F or **More filters** on a search opens Find Files, which matches part of the name, a filename glob, kind, tags, size, modification dates and text in the first 256 KiB of each file. Name, glob and text ignore case. A file must match every field you fill in, and every tag you pick. Tab and Shift+Tab move between the controls, Enter searches, and saves the search too once Save as has a new name. Escape closes. It searches this folder, its subfolders or all of Home. It skips hidden files and folders unless hidden files are shown, and it doesn't follow symlinked folders. Give a search a name to save it in the places column. A new search can't take the name of another saved one.
 
 ## Previewing files
 
@@ -220,7 +221,7 @@ Preview limits:
 - On Wayland, drag files or folders from a tile into another app or onto the desktop. Lark offers a copy and keeps the originals. If Plasma asks, choose **Copy Here**.
 - Drag folders onto the "Drop to pin" slot that opens below the favorites to pin them last, or onto the line between two favorites to pin them there. Pinning never copies or moves anything, and files are left out.
 - Press Ctrl+Shift+C or choose **Hold in tray** to collect files across folders. You can also drag them to **Hold here** at the foot of Places. The tray lasts until you empty it, drop its contents or close the window. Your clipboard stays separate.
-- Open a destination folder and press Ctrl+Shift+V to copy the tray there. Hover over the stack or Tab to it for **Drop here**, **Move here** and the empty button. The folder background menu has both drop commands. Drag the stack onto a folder, tile or place to copy, or hold Shift to move. Lark skips files that changed or went missing and tells you how many. **Move here** leaves files in the tray if they already sit in that folder.
+- Open a destination folder and press Ctrl+Shift+V to copy the tray there. The tray has **Drop here**, **Move here** and a button that empties it. The folder background menu has both drop commands. Drag the stack onto a folder, tile or place to copy, or hold Shift to move. Lark skips files that changed or went missing and tells you how many. **Move here** leaves files in the tray if they already sit in that folder.
 - The destination drive shows progress and the estimated time left. Click the drive to open or close the queue. Transfers run one at a time. Pause, resume or cancel there. When a name is taken, choose **Keep both**, **Skip** or, for items of the same kind, **Replace**. Replace sends the existing item to Trash. Choose **Merge** for two folders, and the queue asks about their clashing children. **Apply to all remaining** repeats your choice wherever it applies in that transfer. A failed transfer offers Retry. After a successful transfer the drive offers **Undo** for six seconds. If another transfer starts on that drive, the finished job and **Undo** appear above it in the queue. Close the queue to find **Undo** on the drive's progress line.
 - Ctrl+Z cancels the newest transfer if it is still running. Undo and redo cover copies, moves, Trash, renames, file and folder creation, extraction, permissions and rotation. Undoing a copy, creation or extraction moves the results to Trash. Undo and redo skip items that have changed since Lark last acted on them.
 - Select several items and choose **Batch rename** to rename them by find and replace or by numbering, with a preview of every new name.
@@ -229,7 +230,7 @@ Preview limits:
 - In a folder's background menu, **New file** offers a blank file, a text file and the files in your XDG Templates directory. The new name opens for editing. **Create link** makes a relative symlink next to a selected item. Hold Alt to choose a destination for **Create link**.
 - **Compress** writes ZIP, tar or tar.gz. **Browse archive** opens ZIP, tar and tar compressed with gzip, xz, Zstandard or bzip2. **Extract archive** extracts those formats to a new folder beside the archive. For a single `.gz`, `.xz`, `.zst` or `.bz2` file, it removes the compression suffix. 7z and RAR extraction needs an optional helper. Lark refuses unsafe entries and chooses a free name if the destination already exists.
 - **Properties** shows type, location, size, owner and dates, and edits read, write and execute permissions. A permission change applies at once to every selected item.
-- **Open terminal here** starts your terminal. Lark uses Plasma's configured terminal, then `$TERMINAL`, then `xdg-terminal-exec`, then the first common terminal it finds, such as Konsole, GNOME Terminal, Ptyxis, kitty, foot or xterm.
+- **Open terminal here**, or **Open in** → **Terminal** on a folder, starts your terminal. Lark uses Plasma's configured terminal, then `$TERMINAL`, then `xdg-terminal-exec`, then the first common terminal it finds, such as Konsole, GNOME Terminal, Ptyxis, kitty, foot or xterm.
 
 Moves need a filesystem that supports `renameat2` with `RENAME_NOREPLACE`. Lark uses it to protect existing names. Copying to and from FUSE mounts, such as network servers and cloud accounts, works: Lark writes each copy straight under its final name. Moving to or from a FUSE mount is refused, and Lark suggests copying instead.
 
@@ -241,7 +242,7 @@ On Plasma, right-click one image and choose **Set as wallpaper**, then **Desktop
 
 For USB, unlock the phone and select file transfer (MTP). Click its row to browse. **Eject** unmounts a GVFS phone. With KIOFuse, **Disconnect** leaves the folder and lets the desktop expire it. Hide both kinds of devices in **Settings → Places → Devices**.
 
-**Connect to server…**, at the end of the servers in the places column, opens SMB, SFTP and WebDAV addresses. Lark doesn't talk to servers itself. KIOFuse mounts the server as a local folder, or GVFS when KIOFuse isn't installed, and the desktop asks for any password. Saved locations keep the name and address only, never a password. The section also lists servers that GVFS or Avahi already found on the local network.
+**Connect to server…**, at the end of the servers in the places column, opens SMB, SFTP and WebDAV addresses. Lark doesn't talk to servers itself. KIOFuse mounts the server as a local folder, or GVFS when KIOFuse isn't installed, and the desktop asks for any password. Saved locations keep the name and address only, never a password. The dialog also lists servers that GVFS or Avahi already found on the local network.
 
 **Add account**, at the end of the cloud accounts, sets up Google Drive, OneDrive, Dropbox or WebDAV through rclone. rclone runs the sign-in, opening your browser for the first three, and stores every token. Connecting mounts the account at `~/Cloud/<name>`. Lark only mounts on a missing or empty folder and only unmounts what it mounted there.
 
@@ -296,7 +297,7 @@ Icon=document-edit
 
 Lark shares the Urgent, Print, Ideas, Portfolio, Work and Personal tags with Dolphin through each file's extended attributes. Baloo helps fill the tag locations with files tagged outside Lark. Lark also checks paths it has tagged itself, including when Baloo is unavailable. On upgrade, Lark copies tags already in settings to the files that still exist. It keeps tags in settings for files whose filesystem refuses them.
 
-Preferences, fallback tags, the tag path cache, favorites and saved searches live in `~/.config/lark/settings.json`. Saved servers live in `~/.config/lark/network.json`, and desks for the next start in `~/.config/lark/session.json`. Opened files are added to `~/.local/share/recently-used.xbel`, shared with other apps. Thumbnails live in `~/.cache/lark/thumbnails`. `$XDG_CONFIG_HOME` and `$XDG_CACHE_HOME` move them.
+Preferences, fallback tags, the tag path cache, favorites and saved searches live in `~/.config/lark/settings.json`. Saved servers live in `~/.config/lark/network.json`, the Google places you show in `~/.config/lark/google-places.json`, and desks for the next start in `~/.config/lark/session.json`. Each window saves only what it changed, so windows open at once keep each other's changes, down to single favorites and folders. If two change the same one, the later change wins. Opened files are added to `~/.local/share/recently-used.xbel`, shared with other apps. Thumbnails live in `~/.cache/lark/thumbnails`. `$XDG_CONFIG_HOME` and `$XDG_CACHE_HOME` move them.
 
 ## Portability limits
 

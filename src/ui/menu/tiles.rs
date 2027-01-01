@@ -1,7 +1,10 @@
 use super::*;
 
+/// A command as an icon over its short `name`. The tooltip gives the whole
+/// `label` and the shortcut.
 pub(super) fn tile(
     icon: &'static str,
+    name: &'static str,
     label: impl AsRef<str>,
     keys: &'static str,
     enabled: bool,
@@ -17,6 +20,7 @@ pub(super) fn tile(
     Stop {
         look: Look::Tile {
             icon: assets::icon(icon),
+            name,
             tooltip,
         },
         enabled,
@@ -29,16 +33,4 @@ pub(super) fn tiles(rows: &mut Vec<Row>, tiles: Vec<Stop>) {
     if !tiles.is_empty() {
         rows.extend([Row::Tiles(tiles), Row::Separator]);
     }
-}
-
-pub(super) fn tile_range(rows: &[Row]) -> Option<std::ops::Range<usize>> {
-    let mut start = 0;
-    for row in rows {
-        let end = start + row.stops().len();
-        if matches!(row, Row::Tiles(_)) {
-            return Some(start..end);
-        }
-        start = end;
-    }
-    None
 }

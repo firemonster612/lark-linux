@@ -2367,14 +2367,18 @@ impl Interactivity {
                 .clicked_state
                 .get_or_insert_with(Default::default)
                 .clone();
-            if active_state.borrow().is_clicked() {
-                window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
-                    if phase == DispatchPhase::Capture {
+            // Lark: always listening, since a quick click releases before the next
+            // frame and would otherwise leave the element looking pressed.
+            window.on_mouse_event({
+                let active_state = active_state.clone();
+                move |_: &MouseUpEvent, phase, window, _cx| {
+                    if phase == DispatchPhase::Capture && active_state.borrow().is_clicked() {
                         *active_state.borrow_mut() = ElementClickedState::default();
                         window.refresh();
                     }
-                });
-            } else {
+                }
+            });
+            if !active_state.borrow().is_clicked() {
                 let active_group_hitbox = self
                     .group_active_style
                     .as_ref()

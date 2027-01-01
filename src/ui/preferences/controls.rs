@@ -23,7 +23,6 @@ pub(in crate::ui) struct MenuCommand {
     pub choice: Choice,
     pub label: &'static str,
     pub icon: &'static str,
-    pub keys: &'static str,
 }
 
 const fn command(
@@ -31,14 +30,12 @@ const fn command(
     setting: &'static str,
     title: &'static str,
     icon: &'static str,
-    keys: &'static str,
 ) -> MenuCommand {
     let label = if title.is_empty() { setting } else { title };
     MenuCommand {
         choice: choice(id, setting, true),
         label,
         icon,
-        keys,
     }
 }
 
@@ -47,146 +44,104 @@ pub(in crate::ui) const MOVE_NEW_FOLDER: MenuCommand = command(
     "Move to new folder",
     "",
     g::MOVE_NEW_FOLDER,
-    "",
 );
-pub(in crate::ui) const SHOW_TARGET: MenuCommand = command(
-    "menu.show_target",
-    "Show link target",
-    "",
-    g::SHOW_TARGET,
-    "",
-);
+pub(in crate::ui) const SHOW_TARGET: MenuCommand =
+    command("menu.show_target", "Show link target", "", g::SHOW_TARGET);
 pub(in crate::ui) const FORGET: MenuCommand =
-    command("menu.forget", "Forget from Recent", "Forget", g::FORGET, "");
+    command("menu.forget", "Forget from Recent", "Forget", g::FORGET);
 pub(in crate::ui) const COPY_PATH: MenuCommand = command(
     "menu.copy_location_path",
     "Copy as path",
     "Path",
     g::COPY_PATH,
-    "",
 );
-pub(in crate::ui) const COPY_NAME: MenuCommand = command(
-    "menu.copy_location_name",
-    "Copy as name",
-    "Name",
-    g::RENAME,
-    "",
-);
+pub(in crate::ui) const COPY_NAME: MenuCommand =
+    command("menu.copy_location_name", "Copy as name", "Name", g::RENAME);
 pub(in crate::ui) const COPY_QUOTED: MenuCommand = command(
     "menu.copy_location_quoted",
     "Copy as quoted path",
     "Quoted path",
     g::TERMINAL,
-    "",
 );
 pub(in crate::ui) const COPY_URI: MenuCommand = command(
     "menu.copy_location_uri",
     "Copy as file URI",
     "File URI",
     g::LINK,
-    "",
 );
-pub(in crate::ui) const MARK_UP: MenuCommand =
-    command("menu.mark_up", "Mark up", "", g::MARK_UP, "");
-pub(in crate::ui) const ROTATE: MenuCommand =
-    command("menu.rotate", "Rotate", "", g::ROTATE_RIGHT, "");
-pub(in crate::ui) const ROTATE_LEFT: MenuCommand = command(
-    "menu.rotate_left",
-    "Rotate left",
-    "Left",
-    g::ROTATE_LEFT,
-    "",
-);
+pub(in crate::ui) const MARK_UP: MenuCommand = command("menu.mark_up", "Mark up", "", g::MARK_UP);
+pub(in crate::ui) const ROTATE: MenuCommand = command("menu.rotate", "Rotate", "", g::ROTATE_RIGHT);
+pub(in crate::ui) const ROTATE_LEFT: MenuCommand =
+    command("menu.rotate_left", "Rotate left", "Left", g::ROTATE_LEFT);
 pub(in crate::ui) const ROTATE_RIGHT: MenuCommand = command(
     "menu.rotate_right",
     "Rotate right",
     "Right",
     g::ROTATE_RIGHT,
-    "",
 );
 pub(in crate::ui) const MOUNT_ISO: MenuCommand =
-    command("menu.mount_iso", "Mount ISO", "", g::MOUNT, "");
+    command("menu.mount_iso", "Mount ISO", "", g::MOUNT);
 pub(in crate::ui) const OPEN_ADMIN: MenuCommand =
-    command("menu.open_admin", "Open as administrator", "", g::ADMIN, "");
-pub(in crate::ui) const ACTIONS: MenuCommand =
-    command("menu.actions", "Actions", "", g::SETTINGS, "");
-pub(in crate::ui) const UNDO: MenuCommand = command("menu.undo", "Undo", "", g::UNDO, "Ctrl+Z");
+    command("menu.open_admin", "Open as administrator", "", g::ADMIN);
+pub(in crate::ui) const ACTIONS: MenuCommand = command("menu.actions", "Actions", "", g::SETTINGS);
+pub(in crate::ui) const UNDO: MenuCommand = command("menu.undo", "Undo", "", g::UNDO);
 pub(in crate::ui) const OPEN_FOLDER_WITH: MenuCommand = command(
     "menu.open_folder_with",
     "Open folder with",
     "",
     g::OPEN_WITH,
-    "",
 );
 pub(in crate::ui) const EJECT_DRIVE: MenuCommand = command(
     "menu.drive_eject",
     "Eject / Unmount drive",
     "Eject / Unmount",
     g::EJECT,
-    "",
 );
 pub(in crate::ui) const DISCONNECT_SERVER: MenuCommand = command(
     "menu.server_disconnect",
     "Disconnect server",
     "Disconnect",
     g::EJECT,
-    "",
 );
-pub(in crate::ui) const REMOVE_SERVER: MenuCommand = command(
-    "menu.server_remove",
-    "Remove server",
-    "Remove",
-    g::REMOVE,
-    "",
-);
+pub(in crate::ui) const REMOVE_SERVER: MenuCommand =
+    command("menu.server_remove", "Remove server", "Remove", g::REMOVE);
 pub(in crate::ui) const COPY_ADDRESS: MenuCommand = command(
     "menu.server_copy",
     "Copy server address",
     "Copy address",
     g::COPY_PATH,
-    "",
 );
-pub(in crate::ui) const EDIT_SEARCH: MenuCommand = command(
-    "menu.search_edit",
-    "Edit saved search",
-    "Edit",
-    g::MARK_UP,
-    "",
-);
+pub(in crate::ui) const EDIT_SEARCH: MenuCommand =
+    command("menu.search_edit", "Edit saved search", "Edit", g::MARK_UP);
 pub(in crate::ui) const RENAME_SEARCH: MenuCommand = command(
     "menu.search_rename",
     "Rename saved search",
     "Rename",
     g::RENAME,
-    "",
 );
 pub(in crate::ui) const REMOVE_SEARCH: MenuCommand = command(
     "menu.search_remove",
     "Remove saved search",
     "Remove",
     g::REMOVE,
-    "",
 );
 pub(in crate::ui) const DUPLICATE_DESK: MenuCommand = command(
     "menu.desk_duplicate",
     "Duplicate desk",
     "Duplicate",
     g::DUPLICATE,
-    "",
 );
 pub(in crate::ui) const CLOSE_OTHERS: MenuCommand = command(
     "menu.desk_close_others",
     "Close other desks",
     "Close others",
     g::CLOSE_TILE,
-    "",
 );
 pub(in crate::ui) const CLOSE_RIGHT: MenuCommand = command(
     "menu.desk_close_right",
     "Close desks to the right",
     "Close to the right",
     g::CLOSE_TILE,
-    "",
 );
 
 pub(in crate::ui) const DEVICES: Choice = choice("places.devices", "Devices", true);
@@ -268,7 +223,7 @@ pub(in crate::ui) const FOLDER_MENU: &[Choice] = &[
     choice("menu.hidden", "Show hidden files", true),
 ];
 
-/// Optional folder header tools. Sort always shows.
+/// Optional folder header tools. Sort has no switch.
 pub(in crate::ui) const TOOLBAR: &[Choice] = &[
     choice("header.back", "Back", true),
     choice("header.view", "Switch view", true),

@@ -1,6 +1,5 @@
 //! Reading a folder from disk. Every function here blocks; call from workers.
 
-use std::cmp::Ordering;
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -15,12 +14,16 @@ pub struct Entry {
     pub is_dir: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    /// A link whose target is gone.
+    pub broken: bool,
 }
 
 impl Entry {
     pub fn kind(&self) -> &'static str {
         if self.is_dir {
             "Folder"
+        } else if self.broken {
+            "Broken link"
         } else {
             super::kind::file_type(&self.name).kind
         }
@@ -60,11 +63,9 @@ pub fn read_entry(path: &Path) -> Option<Entry> {
 /// Builds an entry from a path's own metadata, following a symlink to learn
 /// whether it leads to a folder.
 fn entry(path: PathBuf, meta: &fs::Metadata) -> Entry {
-    let target = if meta.file_type().is_symlink() {
-        fs::metadata(&path).ok()
-    } else {
-        None
-    };
+    let target = (meta.file_type().is_symlink()).then(|| fs::metadata(&path));
+    let broken = target.as_ref().is_some_and(is_gone);
+    let target = target.and_then(Result::ok);
     let meta = target.as_ref().unwrap_or(meta);
     Entry {
         name: path
@@ -74,25 +75,32 @@ fn entry(path: PathBuf, meta: &fs::Metadata) -> Entry {
         is_dir: meta.is_dir(),
         size: meta.len(),
         modified: meta.modified().ok(),
+        broken,
     }
 }
 
-/// Number of entries inside each folder in `entries`, hidden ones excluded.
-/// `None` for files and unreadable folders.
-pub fn child_counts(entries: &[Entry]) -> Vec<Option<u32>> {
-    entries
-        .iter()
-        .map(|e| {
-            e.is_dir
-                .then(|| fs::read_dir(&e.path).ok())
-                .flatten()
-                .map(|r| {
-                    r.flatten()
-                        .filter(|c| !c.file_name().as_bytes().starts_with(b"."))
-                        .count() as u32
-                })
-        })
-        .collect()
+fn is_gone(target: &std::io::Result<fs::Metadata>) -> bool {
+    matches!(target, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Where the link at `path` points, when nothing is there.
+pub fn missing_target(path: &Path) -> Option<PathBuf> {
+    let target = fs::read_link(path).ok()?;
+    is_gone(&fs::metadata(path)).then_some(target)
+}
+
+/// Fills in the missing `counts`: the number of entries inside each folder in
+/// `entries`, hidden ones excluded. `None` stays for files and unreadable folders.
+pub fn count_children(entries: &[Entry], counts: &mut [Option<u32>]) {
+    for (e, count) in entries.iter().zip(counts) {
+        if e.is_dir && count.is_none() {
+            *count = fs::read_dir(&e.path).ok().map(|r| {
+                r.flatten()
+                    .filter(|c| !c.file_name().as_bytes().starts_with(b"."))
+                    .count() as u32
+            });
+        }
+    }
 }
 
 fn free_bytes(dir: &Path) -> Option<u64> {
@@ -117,51 +125,9 @@ fn describe(e: &std::io::Error) -> String {
     }
 }
 
-/// Case-insensitive comparison that orders digit runs by value, so "file 9"
-/// sorts before "file 10".
-pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (mut a, mut b) = (a, b);
-    loop {
-        match (a.chars().next(), b.chars().next()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let ((na, rest_a), (nb, rest_b)) = (split_number(a), split_number(b));
-                let ord = na.len().cmp(&nb.len()).then_with(|| na.cmp(nb));
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-                (a, b) = (rest_a, rest_b);
-            }
-            (Some(x), Some(y)) => {
-                let ord = x.to_lowercase().cmp(y.to_lowercase());
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-                (a, b) = (&a[x.len_utf8()..], &b[y.len_utf8()..]);
-            }
-        }
-    }
-}
-
-/// The digits `s` starts with, without leading zeros, and the rest of it.
-fn split_number(s: &str) -> (&str, &str) {
-    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-    let (number, rest) = s.split_at(end);
-    (number.trim_start_matches('0'), rest)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn natural_order_compares_numbers_by_value() {
-        let mut names = vec!["file 10", "File 9", "file 1", "alpha", "file 09b"];
-        names.sort_by(|a, b| natural_cmp(a, b));
-        assert_eq!(names, ["alpha", "file 1", "File 9", "file 09b", "file 10"]);
-    }
 
     #[test]
     fn reads_a_real_folder() {
@@ -172,13 +138,22 @@ mod tests {
         fs::write(dir.join("sub/shown"), "").unwrap();
         std::os::unix::fs::symlink(dir.join("sub"), dir.join("link")).unwrap();
 
+        std::os::unix::fs::symlink("moved/away.png", dir.join("old.png")).unwrap();
+
         let mut listing = read_listing(&dir).unwrap();
         listing.entries.sort_by(|a, b| a.name.cmp(&b.name));
         let names: Vec<_> = listing.entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["a.txt", "link", "sub"]);
+        assert_eq!(names, ["a.txt", "link", "old.png", "sub"]);
+        let kinds: Vec<_> = listing.entries.iter().map(Entry::kind).collect();
+        assert_eq!(kinds, ["Plain text", "Folder", "Broken link", "Folder"]);
+        let target = |name| missing_target(&dir.join(name));
+        assert_eq!(target("old.png"), Some("moved/away.png".into()));
+        assert_eq!((target("link"), target("a.txt")), (None, None));
         assert_eq!(listing.entries[0].size, 5);
         assert!(listing.entries[1].is_dir);
-        assert_eq!(child_counts(&listing.entries), [None, Some(1), Some(1)]);
+        let mut counts = [None, None, None, Some(7)];
+        count_children(&listing.entries, &mut counts);
+        assert_eq!(counts, [None, Some(1), None, Some(7)], "known counts stay");
         assert!(read_listing(&dir.join("missing")).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }

@@ -251,7 +251,6 @@ impl Browser {
         if !self.cloud.busy.insert(name.clone()) {
             return;
         }
-        let rc = self.cloud.rclone();
         let key = name.clone();
         let home = places::home();
         for id in self.pane_ids() {
@@ -266,12 +265,9 @@ impl Browser {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    if let Some(rc) = rc {
-                        if control::Queue::read(&rc, &key)
-                            .is_ok_and(|q| q.pending(std::path::Path::new("")))
-                        {
-                            return Err("Wait for pending uploads before disconnecting.".into());
-                        }
+                    if control::Queue::read(&key).is_ok_and(|q| q.pending(std::path::Path::new("")))
+                    {
+                        return Err("Wait for pending uploads before disconnecting.".into());
                     }
                     mounts::unmount(&dir)
                 })
@@ -355,7 +351,6 @@ mod tests {
 
     /// A stand-in rclone in a fresh folder, running the shell `body`. Its
     /// `--config` points into the same folder.
-    #[cfg(unix)]
     fn fake_rclone(test: &str, body: &str) -> (Rclone, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("lark-cloud-{test}-{}", std::process::id()));
@@ -372,7 +367,6 @@ mod tests {
         (Rclone { bin, config }, dir)
     }
 
-    #[cfg(unix)]
     #[test]
     fn setup_rechecks_names_the_dialog_did_not_know() {
         // The dialog loaded before someone added "GDrive" outside Lark.
@@ -399,7 +393,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn cancel_stops_a_waiting_sign_in() {
         let script = "echo 'ERROR : please go to the following link: \
@@ -430,7 +423,6 @@ mod tests {
     /// rclone and a throwaway config. Serve a folder holding `hello.txt`:
     /// `rclone serve webdav DIR --addr 127.0.0.1:18080 --user ada --pass s3cret`,
     /// then run with `LARK_TEST_RCLONE=<rclone> cargo test -- --ignored real_rclone`.
-    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "needs rclone, FUSE and a local WebDAV server"]
     fn real_rclone_webdav_round_trip() {
@@ -470,6 +462,27 @@ mod tests {
             std::fs::read_to_string(target.join("hello.txt")).unwrap(),
             "hello\n"
         );
+        let queue = control::Queue::read("dav").unwrap();
+        assert!(!queue.pending(Path::new("")), "an idle mount is not busy");
+        assert_eq!(control::paused("dav"), Some(false));
+        for pause in [true, false] {
+            control::throttle("dav", pause).unwrap();
+            assert_eq!(control::paused("dav"), Some(pause));
+        }
+
+        let draft = target.join("draft.txt");
+        let mut writer = std::fs::File::create(&draft).unwrap();
+        std::io::Write::write_all(&mut writer, b"edit").unwrap();
+        assert!(control::open_for_writing(&draft));
+        assert!(mounts::unmount(&target).unwrap_err().contains("still open"));
+        drop(writer);
+        while control::Queue::read("dav")
+            .unwrap()
+            .pending(Path::new("draft.txt"))
+        {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        std::fs::remove_file(&draft).unwrap();
         mounts::unmount(&target).unwrap();
         assert!(!target.exists());
         assert!(mounts::table().iter().all(|(_, p)| *p != target));

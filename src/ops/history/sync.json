@@ -1,9 +1,9 @@
 {
   "check": "src/ops/history/properties.rs",
   "covered": {
-    "src/ops/history.rs": "2def5564020ce77c6c25d773fb83e3c3cf6456a6238bcd30a7c67d91850575f6",
-    "src/ops/placed.rs": "4fb99c4b0469cdb21e43a410c8a5d97e44512b2f1fed911daad0830bd48bfc2e",
-    "src/ops/transfer.rs": "bd9eab531449daa2d6020a4f15ba27df17e91d1738e41be7900f9eb0fe353074",
-    "src/ops/trash.rs": "4c1f214410d87437315147fc989401aac576267a8dd060dde58f22eb9ad12d9d"
+    "src/ops/history.rs": "e8c0f9b09df7d1c82351d1dccb9296380c1ffc00f32fa1b8bbbfd033de032255",
+    "src/ops/placed.rs": "438fbd313281656492b3d5792211d4a18aa64264a9ed8cec5e55908faabb5ce4",
+    "src/ops/transfer.rs": "0ee9ad3aff773bcf00b1afa1d0404865bfa61b1f22408b73221e7726e7d348cf",
+    "src/ops/trash.rs": "b4d2bd06942302217ca13d516eb83a093ec1b98bfd037fcde60ece860a9b1ee9"
   }
 }

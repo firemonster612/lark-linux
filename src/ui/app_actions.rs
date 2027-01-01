@@ -19,6 +19,7 @@
 //! one-color version of it. A file someone else could change is skipped.
 
 use super::browser::Browser;
+use crate::browse::places::data_dirs;
 use gpui::{Context, SharedString, Window};
 use std::{
     collections::{HashMap, HashSet},
@@ -55,17 +56,15 @@ pub(super) struct Extension {
 }
 
 impl Browser {
-    pub(super) fn load_app_actions(&mut self, cx: &mut Context<Self>) {
-        if !self.saved.settings.show_app_actions || self.in_trash() {
+    /// `types` holds the MIME types of the selected items.
+    pub(super) fn load_app_actions(&mut self, types: Vec<&'static str>, cx: &mut Context<Self>) {
+        if !self.saved.settings.show_app_actions || types.is_empty() {
             return;
         }
         let paths = self.selected_paths();
-        if paths.is_empty() {
-            return;
-        }
         let current = Rc::downgrade(&self.app_actions_state.request);
         self.run(
-            move || discover(&paths),
+            move || discover(&paths, &types.into_iter().collect()),
             move |this, actions, cx| {
                 if current.upgrade().is_none() {
                     return;
@@ -160,23 +159,12 @@ struct Found {
     args: Vec<OsString>,
 }
 
-/// Blocking: actions matching `paths`, with their icons read.
-fn discover(paths: &[PathBuf]) -> Vec<Found> {
-    let mime: HashSet<_> = paths
-        .iter()
-        .map(|p| {
-            if p.is_dir() {
-                "inode/directory"
-            } else {
-                mime_guess::from_path(p)
-                    .first_raw()
-                    .unwrap_or("application/octet-stream")
-            }
-        })
-        .collect();
+/// Blocking: actions matching `paths` of the types `mime`, with their icons
+/// read.
+fn discover(paths: &[PathBuf], mime: &HashSet<&str>) -> Vec<Found> {
     let mut found: Vec<_> = catalog()
         .into_iter()
-        .filter(|(_, _, spec)| spec.accepts(paths, &mime))
+        .filter(|(_, _, spec)| spec.accepts(paths, mime))
         .filter_map(|(_, _, spec)| {
             Some(Found {
                 args: expand(&spec.exec, paths)?,
@@ -192,13 +180,7 @@ fn discover(paths: &[PathBuf]) -> Vec<Found> {
 
 /// Reads every extension file once per name, user files first.
 fn catalog() -> Vec<(Source, String, Spec)> {
-    let data = std::env::var_os("XDG_DATA_DIRS")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    let dirs: Vec<PathBuf> = dirs::data_dir()
-        .into_iter()
-        .chain(std::env::split_paths(&data))
-        .collect();
+    let dirs = data_dirs();
     let mut specs = Vec::new();
     for (source, sub, ext) in [
         (Source::Kde, "kio/servicemenus", "desktop"),

@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use gpui::{
-    div, linear_color_stop, linear_gradient, point, prelude::*, px, Context, DragMoveEvent,
-    MouseButton, MouseUpEvent, Pixels, Render, ScrollHandle, SharedString, Window,
+    div, point, prelude::*, px, Context, DragMoveEvent, MouseButton, MouseUpEvent, Pixels, Render,
+    ScrollHandle, SharedString, Window,
 };
 
 use super::super::browser::{trash_files, Browser};
@@ -16,8 +16,12 @@ use super::super::settings::OpenPreferences;
 use super::super::theme::{self, Theme};
 use super::super::widgets::controls::{self, STRONG};
 use super::super::widgets::icon_button::{icon_button, BUTTON};
-use super::super::widgets::{line_icon, tip, tip_below, CONTROL_GLYPH};
-use super::super::{frame, surface, Find};
+use super::super::widgets::{line_icon, tip_below, CONTROL_GLYPH};
+use super::super::{
+    frame,
+    scroll::{self, Edge},
+    surface, Find,
+};
 use super::activation::{drag_target, move_item};
 use super::closed::ClosedTab;
 use widths::{Sizing, CLOSE, GAP, HOVER_CLOSE};
@@ -25,12 +29,14 @@ use widths::{Sizing, CLOSE, GAP, HOVER_CLOSE};
 mod widths;
 
 const DESK_H: f32 = 36.;
+/// The same as a place's chip and a tile.
+const DESK_R: f32 = 6.;
 const DESK_PAD: f32 = 12.;
 const CLOSE_PAD: f32 = 5.;
 const ITEM_GAP: f32 = 4.;
 const END: f32 = 12.;
 const GRAB_SPACE: f32 = 32.;
-const EDGE: f32 = 24.;
+const EDGE: f32 = scroll::FADE;
 #[derive(Default)]
 pub struct TabStrip {
     scroll: ScrollHandle,
@@ -64,7 +70,7 @@ impl TabStrip {
         self.sizing.thaw();
     }
 
-    /// Keep a chosen desk clear of both edge fades. The scroll handle
+    /// Keep a chosen desk clear of both edges. The scroll handle
     /// reports child bounds before the scroll offset is applied.
     fn scroll_by(&self, dx: Pixels) -> bool {
         let old = self.scroll.offset();
@@ -149,7 +155,7 @@ impl Render for DraggedTab {
             .h(px(DESK_H))
             .w(px(self.width))
             .px(px(DESK_PAD))
-            .rounded(px(7.))
+            .rounded(px(DESK_R))
             .bg(t.window_bg)
             .shadow(surface::float(t))
             .font_family(theme::FONT)
@@ -187,7 +193,7 @@ fn strip_button(
 ) -> gpui::Stateful<gpui::Div> {
     icon_button(id, icon, true, t)
         .occlude()
-        .tooltip(tip(label, t))
+        .tooltip(tip_below(label, theme::TAB_BAR_H, t))
 }
 
 // A child can occlude the strip. Observe pointer exit during capture.
@@ -290,14 +296,10 @@ impl Browser {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = &self.theme;
-        let shortcut = |label: &str, id| {
-            super::super::keymap::keys_of(id, self.saved.settings.shortcuts())
-                .first()
-                .map_or_else(
-                    || label.to_owned(),
-                    |key| format!("{label} ({})", super::super::keymap::display(key)),
-                )
-        };
+        let close_label = self.with_key("Close desk", "close-desk");
+        let new_label = self.with_key("New desk", "new-desk");
+        let settings_label = self.with_key("Settings", "settings");
+        let find_label = self.with_key("Find", "find");
         let roots = self.roots();
         let trash = trash_files();
         let pinned = self.pinned_count();
@@ -342,7 +344,7 @@ impl Browser {
             }
         }
         let several = self.tabs.len() > 1;
-        let (ring, hover, ink) = (controls::ring(t), t.hover, t.fg);
+        let (ring, hover, pressed, ink) = (controls::ring(t), t.hover, t.pressed(), t.fg);
         let scroll_x = f32::from(strip.scroll.offset().x);
         let mut x = 0.;
         let first = strip.chip.is_none();
@@ -430,7 +432,7 @@ impl Browser {
                             .child(line_icon(
                                 icon,
                                 CONTROL_GLYPH,
-                                if on { t.fg } else { t.fg2 },
+                                if on { t.fg } else { t.glass_fg2 },
                             ))
                     } else if name_room >= 12. {
                         d.pl(px(DESK_PAD))
@@ -463,14 +465,11 @@ impl Browser {
                 .size(px(CLOSE))
                 .rounded_full()
                 .hover(move |s| s.bg(hover))
+                .active(move |s| s.bg(pressed))
                 .when(!on, |d| {
                     d.invisible().group_hover(group.clone(), |s| s.visible())
                 })
-                .tooltip(tip_below(
-                    shortcut("Close Desk", "close-desk"),
-                    theme::TAB_BAR_H,
-                    t,
-                ))
+                .tooltip(tip_below(close_label.clone(), theme::TAB_BAR_H, t))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .child(
                     line_icon("close", CONTROL_GLYPH, t.fg2)
@@ -489,7 +488,7 @@ impl Browser {
                 .flex_none()
                 .h(px(DESK_H))
                 .w(px(width))
-                .rounded(px(7.))
+                .rounded(px(DESK_R))
                 .when(on, |d| d.tab_index(0))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .focus({
@@ -504,7 +503,9 @@ impl Browser {
                     if on {
                         d.text_color(t.fg).font_weight(STRONG)
                     } else {
-                        d.text_color(t.fg2).hover(move |s| s.bg(hover))
+                        d.text_color(t.glass_fg2)
+                            .hover(move |s| s.bg(hover).text_color(ink))
+                            .active(move |s| s.bg(pressed))
                     }
                 })
                 .when(dragging == Some(key), |d| d.opacity(0.35))
@@ -573,7 +574,7 @@ impl Browser {
                     .whitespace_nowrap()
                     .flex()
                     .items_center()
-                    .text_color(t.fg2)
+                    .text_color(t.glass_fg2)
                     .opacity((r.width / 80.).min(1.))
                     .child(div().ml(px(DESK_PAD)).child(desk.label.clone())),
             );
@@ -582,19 +583,10 @@ impl Browser {
         if moving {
             window.request_animation_frame();
         }
-        let glass = t.glass(false).0;
-        let fade = |left: bool| {
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .w(px(EDGE))
-                .map(|d| if left { d.left_0() } else { d.right_0() })
-                .bg(linear_gradient(
-                    if left { 90. } else { 270. },
-                    linear_color_stop(glass, 0.),
-                    linear_color_stop(glass.opacity(0.), 1.),
-                ))
+        // The strip lies along the glass's top, so both its ends fade into that.
+        let edge = match frame::edge(t, self.blurred) {
+            Edge::Fade(top, _) => Edge::Fade(top, top),
+            rule => rule,
         };
         let chip = chip.map(|r| {
             div()
@@ -603,7 +595,7 @@ impl Browser {
                 .top(px(r.y))
                 .w(px(r.width))
                 .h(px(r.height))
-                .rounded(px(7.))
+                .rounded(px(DESK_R))
                 .bg(t.window_bg)
                 .shadow(surface::sheet(t))
         });
@@ -645,7 +637,7 @@ impl Browser {
                     .opacity(1. - self.field.shown())
                     .children(chip)
                     .child(
-                        super::super::scroll::horizontal(
+                        scroll::horizontal(
                             div()
                                 .id("tab-list")
                                 .occlude()
@@ -660,12 +652,8 @@ impl Browser {
                             Some(&strip.scroll),
                             t.fg2,
                         )
-                        .without_bars(),
-                    )
-                    .when(scroll_x < -0.5, |d| d.child(fade(true)))
-                    .when(
-                        scroll_x + f32::from(strip.scroll.max_offset().width) > 0.5,
-                        |d| d.child(fade(false)),
+                        .without_bars()
+                        .marking(edge),
                     ),
             )
             .when(!leaving.is_empty(), |d| {
@@ -681,19 +669,19 @@ impl Browser {
                 )
             })
             .child(
-                strip_button("new-tab", "add", shortcut("New Desk", "new-desk"), t)
+                strip_button("new-tab", "add", new_label, t)
                     .opacity(1. - self.field.shown())
                     .on_click(cx.listener(|this, _, window, cx| this.new_tab(window, cx))),
             )
             .child(div().flex_1().h_full().min_w(px(GRAB_SPACE)))
             .child(self.render_notice(cx))
             .child(
-                strip_button("settings", "prefs", shortcut("Settings", "settings"), t).on_click(
-                    |_, window, cx| window.dispatch_action(Box::new(OpenPreferences), cx),
-                ),
+                strip_button("settings", "prefs", settings_label, t).on_click(|_, window, cx| {
+                    window.dispatch_action(Box::new(OpenPreferences), cx)
+                }),
             )
             .child(
-                strip_button("find", "search", shortcut("Find", "find"), t)
+                strip_button("find", "search", find_label, t)
                     .capture_any_mouse_down(cx.listener(Self::press_find_button))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(Find), cx)),
             )

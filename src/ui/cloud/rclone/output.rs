@@ -28,7 +28,7 @@ pub fn spawn_error(e: &std::io::Error) -> String {
 }
 
 pub const NOT_INSTALLED: &str =
-    "rclone is not installed. Install it from your package manager or rclone.org, then refresh.";
+    "rclone is not installed. Install it from your package manager or rclone.org, then check again.";
 
 /// `listremotes --long` lines look like `name:   type`.
 pub(super) fn parse_remotes(out: &str) -> Vec<(String, String)> {
@@ -76,7 +76,6 @@ pub(super) fn parse_step(out: &str) -> Result<Step, String> {
         help: text(&option["Help"]).trim().to_string(),
         default,
         choices,
-        exclusive: option["Exclusive"].as_bool().unwrap_or(false),
         password: option["IsPassword"].as_bool().unwrap_or(false),
         error: error.map(|e| redact(e.trim())),
     }))
@@ -100,7 +99,7 @@ pub fn friendly(stderr: &[String]) -> String {
                 "fuse: device not found",
                 "failed to mount fuse",
             ][..],
-            "Connecting needs FUSE. Install fuse3 (or macFUSE on macOS), then try again.",
+            "Connecting needs FUSE. Install fuse3, then try again.",
         ),
         (
             &[
@@ -223,7 +222,7 @@ mod tests {
         assert_eq!(q.help, "Type of connection");
         assert_eq!(q.default, "onedrive");
         assert_eq!(q.choices.len(), 2);
-        assert!(q.exclusive && q.error.is_none());
+        assert!(q.error.is_none());
         let bool_default =
             r#"{"State":"s","Option":{"Help":"Shared drive?","Default":false},"Error":""}"#;
         let Ok(Step::Ask(q)) = parse_step(bool_default) else {

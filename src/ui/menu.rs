@@ -4,8 +4,8 @@
 //! opened on. It owns the keyboard while open: arrows, Home and End move,
 //! Enter and Space choose, Escape and Tab close.
 //!
-//! A menu is a paper sheet that grows out of the corner it opened from, by
-//! size and opacity, and shrinks back into it when it closes. It flips to
+//! A menu is a paper sheet that fades in while it grows the last tenth of its
+//! size from the corner it opened from, and leaves the same way. It flips to
 //! stay inside the window.
 
 use std::path::{Path, PathBuf};
@@ -41,18 +41,31 @@ actions!(
         MenuEnd,
         MenuChoose,
         MenuClose,
+        OpenProperties,
     ]
 );
 
-const MENU_W: f32 = 256.;
+/// A menu with tiles or choices is this wide. One of plain rows is as wide as
+/// they need, from `MIN_W` up to this.
+const MENU_W: f32 = 288.;
+const MIN_W: f32 = 184.;
+/// The folder menu has four sort choices beside their label.
+const SORT_W: f32 = 316.;
+const RADIUS: f32 = 10.;
 /// The slot before every row's label, whether or not it holds an icon.
 const ICON_SLOT: f32 = 16.;
 const ICON_GAP: f32 = 8.;
 const PAD: f32 = 5.;
 const ITEM_H: f32 = 28.;
-const TAGS_H: f32 = 30.;
+/// A row of choices or tags in one track, and the least side of each.
+const GROUP_H: f32 = 36.;
+const CHOICE: f32 = 28.;
+const TILES_H: f32 = 52.;
 const RULE_H: f32 = 9.;
 const HEADING_H: f32 = 26.;
+/// Ink over the row, tile or tag in use, and over one being pressed.
+pub(super) const LIT: f32 = 0.1;
+pub(super) const PRESSED: f32 = 0.2;
 /// Space kept between a menu and the window edge.
 const MARGIN: f32 = 8.;
 
@@ -111,31 +124,44 @@ pub(super) struct Menu {
     /// The Lark window, or its preview for a text menu there.
     window: AnyWindowHandle,
     pane_id: PaneId,
-    position: Point<Pixels>,
-    corner: Corner,
+    anchor: Anchor,
     focus: FocusHandle,
     /// Takes focus back when the menu closes.
     restore: FocusHandle,
     /// The stop the keyboard or pointer is on, as an index into `stops`.
     highlight: Option<usize>,
+    /// The highlight came from a key, so a chosen segment under it shows the
+    /// focus ring.
+    by_keys: bool,
     /// Scrolls rows when the menu is taller than the window allows.
     scroll: ScrollHandle,
+    steady: Steady,
     dropbox: Vec<super::cloud::Verb>,
     apps: Vec<Rc<desktop::Application>>,
     shift: bool,
     alt: bool,
     capabilities: file_commands::Capabilities,
+    /// The tags every selected item had when the menu opened.
+    tags: Vec<Tag>,
     submenu: Option<Submenu>,
     hover_task: Option<gpui::Task<()>>,
     presence: Presence,
+}
+
+/// What a menu's sheet hangs from.
+#[derive(Clone, Copy)]
+struct Anchor {
+    at: Point<Pixels>,
+    corner: Corner,
+    /// The top `Steady` gives the sheet after rows came late.
+    top: Option<f32>,
 }
 
 /// A closed menu drawn until it has shrunk back into its corner.
 pub(super) struct MenuExit {
     window: AnyWindowHandle,
     rows: Vec<Row>,
-    position: Point<Pixels>,
-    corner: Corner,
+    anchor: Anchor,
     highlight: Option<usize>,
     presence: Presence,
 }
@@ -161,11 +187,13 @@ enum Look {
         /// The current choice of a set, such as the sort.
         current: bool,
     },
-    /// One of a row of choices, such as the sort fields.
     Tile {
         icon: SharedString,
+        name: &'static str,
+        /// The whole command, with its shortcut.
         tooltip: String,
     },
+    /// One of a row of choices, such as the sort fields.
     Choice {
         label: &'static str,
         on: bool,
@@ -178,9 +206,8 @@ enum Look {
 
 enum Row {
     Stop(Stop),
-    /// Stops laid out side by side: tags, or choices after an icon key
-    /// and a label.
-    Group(Option<(&'static str, &'static str)>, Vec<Stop>),
+    /// Tags or choices side by side, after an icon key and a label.
+    Group(&'static str, &'static str, Vec<Stop>),
     Tiles(Vec<Stop>),
     Separator,
     Heading(&'static str),
@@ -190,9 +217,8 @@ impl Row {
     fn height(&self) -> f32 {
         match self {
             Row::Stop(_) => ITEM_H,
-            Row::Group(None, _) => TAGS_H,
-            Row::Group(Some(_), _) => ITEM_H,
-            Row::Tiles(_) => 46.,
+            Row::Group(..) => GROUP_H,
+            Row::Tiles(_) => TILES_H,
             Row::Separator => RULE_H,
             Row::Heading(_) => HEADING_H,
         }
@@ -203,7 +229,7 @@ impl Row {
     fn stops(&self) -> &[Stop] {
         match self {
             Self::Stop(stop) => std::slice::from_ref(stop),
-            Self::Group(_, stops) | Self::Tiles(stops) => stops,
+            Self::Group(_, _, stops) | Self::Tiles(stops) => stops,
             _ => &[],
         }
     }
@@ -215,15 +241,17 @@ fn stops(rows: &[Row]) -> impl Iterator<Item = &Stop> {
 
 mod desktop;
 pub(super) use desktop::spawn_reaped;
-mod rows;
-mod tiles;
-use tiles::tile_range;
+use desktop::FOLDER_TYPE;
 mod admin;
 mod file_commands;
 mod iso;
 mod keys;
+mod rows;
+mod tiles;
 use keys::Step;
 mod sheet;
+mod steady;
+use steady::Steady;
 mod submenu;
 mod wallpaper;
 use submenu::{Branch, Submenu};
@@ -387,38 +415,57 @@ impl Browser {
         self.take_menu();
         // A new menu grows from its own corner; the old one is gone at once.
         self.menu_exit = None;
-        if matches!(kind, Kind::Items) {
-            self.load_app_actions(cx);
-            self.load_open_with(focus.clone(), self.selected_paths(), cx);
-            self.load_menu_capabilities(focus.clone(), cx);
-            self.refresh_peers(cx);
-        } else if matches!(kind, Kind::Background) && self.writable() {
-            self.load_open_with(focus.clone(), vec![self.pane.dir.clone()], cx);
+        match kind {
+            Kind::Items if !self.in_trash() => {
+                let types = self.selected_types();
+                // Folders can't be sent to a phone.
+                if !types.contains(&FOLDER_TYPE) {
+                    self.refresh_peers(cx);
+                }
+                self.load_app_actions(types.clone(), cx);
+                self.load_open_with(focus.clone(), types, cx);
+                self.load_menu_capabilities(focus.clone(), cx);
+            }
+            Kind::Background if self.writable() => {
+                self.load_open_with(focus.clone(), vec![FOLDER_TYPE], cx);
+            }
+            _ => {}
         }
+        let tags = match kind {
+            Kind::Items => self.shared_tags(),
+            _ => Vec::new(),
+        };
+        let pastes =
+            matches!(kind, Kind::Items | Kind::Background) && self.selected_folder().is_some();
         let mut presence = Presence::hidden_with(QUICK);
         presence.show();
-        let text_menu = matches!(kind, Kind::Text(_));
         self.menu = Some(Menu {
             kind,
             window: window.window_handle(),
             pane_id,
-            position,
-            corner,
+            anchor: Anchor {
+                at: position,
+                corner,
+                top: None,
+            },
             focus,
             restore,
             highlight: None,
+            by_keys: false,
             scroll: ScrollHandle::new(),
+            steady: Steady::default(),
             dropbox: Vec::new(),
             apps: Vec::new(),
             shift: window.modifiers().shift,
             alt: window.modifiers().alt,
             capabilities: file_commands::Capabilities::default(),
+            tags,
             submenu: None,
             hover_task: None,
             presence,
         });
-        if !text_menu {
-            self.load_dropbox_verbs(cx);
+        self.load_dropbox_verbs(cx);
+        if pastes {
             self.refresh_paste_availability(cx);
         }
         cx.notify();
@@ -435,8 +482,7 @@ impl Browser {
             self.menu_exit = Some(MenuExit {
                 window: menu.window,
                 rows,
-                position: menu.position,
-                corner: menu.corner,
+                anchor: menu.anchor,
                 highlight: menu.highlight,
                 presence: std::mem::replace(&mut menu.presence, Presence::hidden()),
             });
@@ -583,6 +629,9 @@ impl Browser {
         )
         .on_action(cx.listener(|this, _: &MoveToOther, _, cx| this.send_to_other_pane(true, cx)))
         .on_action(cx.listener(|this, _: &OpenMenu, window, cx| this.keyboard_menu(window, cx)))
+        .on_action(
+            cx.listener(|this, _: &OpenProperties, window, cx| this.show_properties(window, cx)),
+        )
         .on_action(
             cx.listener(|this, menu: &TextMenu, window, cx| this.open_text_menu(menu, window, cx)),
         )

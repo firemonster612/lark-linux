@@ -2,6 +2,7 @@
 //! they were started. `S` is what starts a job.
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,13 +11,21 @@ use crate::ui::motion::Spring;
 
 use lark::ops::Control;
 
+/// Progress moves on screen in steps of this share, under half a pixel of the
+/// queue's bar.
+const STEP: f32 = 0.001;
+/// A step this large glides. Smaller ones are too short to see gliding, and a
+/// long copy that glided would redraw the window on every refresh.
+const GLIDE: f32 = 0.005;
+
 #[derive(Default)]
 pub(super) struct Transfer {
     pub dest: PathBuf,
     pub resolved_dest: Option<PathBuf>,
     pub what: String,
     pub first: String,
-    pub undoable: bool,
+    /// What Ctrl+Z calls this transfer, or `None` when it can't cancel it.
+    pub action: Option<&'static str>,
 }
 
 pub(super) struct Job<S> {
@@ -27,6 +36,8 @@ pub(super) struct Job<S> {
     pub apply_remaining: bool,
     samples: VecDeque<(Instant, u64)>,
     total: u64,
+    /// The status, file and taken path at the last sample.
+    said: (Option<String>, Option<OsString>, Option<PathBuf>),
     pub control: Arc<Control>,
     /// Present until the job starts.
     start: Option<S>,
@@ -42,15 +53,35 @@ impl<S> Job<S> {
             prompted: false,
             apply_remaining: false,
             total: 0,
+            said: (None, None, None),
             control,
             start: Some(start),
         }
     }
 
-    pub fn sample(&mut self, now: Instant, done: u64, total: u64) {
+    /// Takes in the bytes copied so far. Gives true when that changes what the
+    /// job shows. While it isn't `on_screen`, nothing advances its progress,
+    /// which then follows at once so it is right when it appears.
+    pub fn sample(&mut self, now: Instant, done: u64, total: u64, on_screen: bool) -> bool {
+        self.estimate(now, done, total);
+        let progress = (done as f32 / total.max(1) as f32).min(1.);
+        let step = (progress - self.progress.target()).abs();
+        let moved = step >= STEP || (step > 0. && progress == 1.);
+        if !on_screen || (moved && step < GLIDE) {
+            self.progress.jump(progress);
+        } else if moved {
+            self.progress.set(progress);
+        }
+        let control = &self.control;
+        let said = (self.status(), control.current(), control.taken());
+        let changed = moved || said != self.said;
+        self.said = said;
+        on_screen && changed
+    }
+
+    /// Keeps the last few seconds of samples, which the time left comes from.
+    fn estimate(&mut self, now: Instant, done: u64, total: u64) {
         self.total = total;
-        self.progress
-            .set((done as f32 / total.max(1) as f32).min(1.));
         if self.control.is_paused() || self.control.taken().is_some() || total == 0 {
             self.samples.clear();
             return;
@@ -169,15 +200,62 @@ mod tests {
     fn estimate_uses_recent_bytes_and_forgets_pauses() {
         let mut job = Job::new(1, Transfer::default(), Arc::default(), ());
         let start = Instant::now();
-        job.sample(start, 0, 1000);
+        job.sample(start, 0, 1000, true);
         assert_eq!(job.seconds_left(), None);
-        job.sample(start + Duration::from_secs(1), 100, 1000);
+        job.sample(start + Duration::from_secs(1), 100, 1000, true);
         assert_eq!(job.seconds_left(), Some(9));
-        job.sample(start + Duration::from_secs(5), 300, 1000);
+        job.sample(start + Duration::from_secs(5), 300, 1000, true);
         assert_eq!(job.seconds_left(), Some(14));
         job.control.set_paused(true);
-        job.sample(start + Duration::from_secs(6), 300, 1000);
+        job.sample(start + Duration::from_secs(6), 300, 1000, true);
         assert_eq!(job.seconds_left(), None);
+    }
+
+    /// Samples `job` ten times a second for a minute of a copy that takes
+    /// `seconds`, and counts the samples that changed what it shows.
+    fn changes(job: &mut Job<()>, seconds: u64, on_screen: bool) -> usize {
+        job.start = None;
+        let start = Instant::now();
+        let total = seconds * 10;
+        (0..600)
+            .filter(|&tick| {
+                let now = start + Duration::from_millis(100 * tick);
+                job.sample(now, tick.min(total), total, on_screen)
+            })
+            .count()
+    }
+
+    fn job() -> Job<()> {
+        Job::new(1, Transfer::default(), Arc::default(), ())
+    }
+
+    #[test]
+    fn only_what_a_job_shows_asks_for_a_redraw() {
+        // An hour's copy moves a visible step about every 4 s. The time left
+        // changes about once a second.
+        let mut long = job();
+        assert!((15..=120).contains(&changes(&mut long, 3600, true)));
+        assert!(long.progress.settled(), "small steps don't glide");
+
+        let mut paused = job();
+        paused.control.set_paused(true);
+        paused.start = None;
+        let now = Instant::now();
+        assert!(paused.sample(now, 300, 1000, true));
+        assert!(!paused.sample(now + Duration::from_secs(1), 300, 1000, true));
+
+        let mut short = job();
+        short.start = None;
+        assert!(short.sample(now, 300, 1000, true));
+        assert!(!short.progress.settled(), "a large step glides");
+    }
+
+    #[test]
+    fn a_job_out_of_sight_keeps_its_progress_ready() {
+        let mut hidden = job();
+        assert_eq!(changes(&mut hidden, 120, false), 0);
+        assert!((hidden.progress.value() - 0.5).abs() < 0.01);
+        assert!(hidden.progress.settled());
     }
 
     #[test]

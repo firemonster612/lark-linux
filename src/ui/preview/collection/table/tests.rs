@@ -1,6 +1,8 @@
 use super::*;
 use std::io::Write;
 
+use lark::archive::Progress;
+
 fn names(table: &Table) -> Vec<&str> {
     table.rows.iter().map(|r| r.cells[0].as_str()).collect()
 }
@@ -83,18 +85,32 @@ fn archive_descends_and_climbs() {
     zip.finish().unwrap();
 
     let root = Place::root(&path, false);
-    let (top, items) = load(&path, &root, None, ListingOptions::default()).unwrap();
+    let (top, items) = load(
+        &path,
+        &root,
+        None,
+        ListingOptions::default(),
+        &Progress::default(),
+    )
+    .unwrap();
     assert_eq!(names(&top), ["docs", "top.txt"]);
     let Mark::Folder(docs) = top.rows[0].mark.clone() else {
         panic!("docs is a folder")
     };
-    let (inside, items) = load(&path, &docs, items, ListingOptions::default()).unwrap();
+    let (inside, items) = load(
+        &path,
+        &docs,
+        items,
+        ListingOptions::default(),
+        &Progress::default(),
+    )
+    .unwrap();
     assert_eq!(names(&inside), ["inner", "b.txt"]);
     let options = ListingOptions {
         folders_first: false,
         ..Default::default()
     };
-    let (mixed, _) = load(&path, &docs, items, options).unwrap();
+    let (mixed, _) = load(&path, &docs, items, options, &Progress::default()).unwrap();
     assert_eq!(names(&mixed), ["b.txt", "inner"]);
     assert_eq!(docs.label(&path), "a.zip/docs");
     assert_eq!(docs.up(&path), Some(root));

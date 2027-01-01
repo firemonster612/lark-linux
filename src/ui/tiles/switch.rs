@@ -54,15 +54,7 @@ impl Switch {
     }
 
     pub(in crate::ui) fn name(&self, index: usize) -> impl IntoElement {
-        let grid = matches!(self.last, Some((_, View::Icons)));
-        self.measure(index, move |p, mut b| {
-            if grid {
-                // Exclude the name chip's horizontal inset.
-                b.origin.x += px(6.);
-                b.size.width -= px(12.);
-            }
-            p.name = b;
-        })
+        self.measure(index, |p, b| p.name = b)
     }
 
     fn measure(
@@ -210,8 +202,6 @@ impl Browser {
             let mark = Mark::new(self.pane.selected.contains(&ix), active, false);
             let (label, _) = self.item_name(window, entry, name.width + 1., mark.weight());
             let thumb = div().w(px(w)).h(px(h)).child(picture);
-            let label =
-                label.when_some(mark.fill(&self.theme), |d, fill| d.bg(fill).rounded(px(4.)));
             layer = layer
                 .child(
                     positioned(art)

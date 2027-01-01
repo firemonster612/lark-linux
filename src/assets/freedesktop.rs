@@ -1,11 +1,15 @@
 //! Icon lookup in the user's freedesktop icon theme: the KDE or GTK theme
 //! setting, its inherited themes, then hicolor, with directories matched by
-//! size as the Icon Theme Specification describes. Building `IconThemes`
-//! lists every theme directory once, so call it off the GPUI thread.
+//! size as the Icon Theme Specification describes. A theme's directories are
+//! listed once, when a lookup first reaches it, so look up icons off the GPUI
+//! thread until `list_all` has run.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::OnceLock;
+
+use crate::browse::places::data_dirs;
 
 type Ini = HashMap<String, HashMap<String, String>>;
 
@@ -18,8 +22,8 @@ struct Theme {
     /// The theme's folder in each base directory.
     roots: Vec<PathBuf>,
     dirs: Vec<Dir>,
-    /// Icon name to its files, in the order of `dirs`.
-    files: HashMap<Box<str>, Vec<IconFile>>,
+    /// Icon name to its files, in the order of `dirs`, listed on first use.
+    files: OnceLock<HashMap<Box<str>, Vec<IconFile>>>,
 }
 
 /// One size directory of a theme, merged across the base directories.
@@ -39,9 +43,47 @@ struct IconFile {
 }
 
 impl Theme {
+    /// Blocking on first use: lists every directory of the theme.
+    fn files(&self) -> &HashMap<Box<str>, Vec<IconFile>> {
+        self.files.get_or_init(|| self.list())
+    }
+
+    fn list(&self) -> HashMap<Box<str>, Vec<IconFile>> {
+        let mut files: HashMap<Box<str>, Vec<IconFile>> = HashMap::new();
+        for (dir, sub) in (0..).zip(&self.dirs) {
+            for (root, path) in (0..).zip(&self.roots) {
+                let Ok(entries) = std::fs::read_dir(path.join(&sub.name)) else {
+                    continue;
+                };
+                for file in entries.flatten().map(|e| e.file_name()) {
+                    let Some((stem, ext)) = file.to_str().and_then(|f| f.rsplit_once('.')) else {
+                        continue;
+                    };
+                    if stem.is_empty() || !matches!(ext, "png" | "svg") {
+                        continue;
+                    }
+                    let icon = IconFile {
+                        dir,
+                        root,
+                        svg: ext == "svg",
+                    };
+                    match files.get_mut(stem) {
+                        // The first file of a name in a directory wins.
+                        Some(icons) if icons.last().is_some_and(|i| i.dir == dir) => {}
+                        Some(icons) => icons.push(icon),
+                        None => {
+                            files.insert(stem.into(), vec![icon]);
+                        }
+                    }
+                }
+            }
+        }
+        files
+    }
+
     fn find(&self, name: &str, size: u32, svg_only: bool) -> Option<PathBuf> {
         let file = self
-            .files
+            .files()
             .get(name)?
             .iter()
             .filter(|f| f.svg || !svg_only)
@@ -76,6 +118,13 @@ impl IconThemes {
             }
         }
         IconThemes(themes)
+    }
+
+    /// Lists the themes no lookup has needed yet, so later ones don't wait.
+    pub fn list_all(&self) {
+        for theme in &self.0 {
+            theme.files();
+        }
     }
 
     /// The best file for the first of `names` that a theme has, searching each
@@ -161,39 +210,11 @@ fn load_theme(name: &str, bases: &[PathBuf]) -> Option<(Theme, Vec<String>)> {
             })
         })
         .collect();
-    let mut theme = Theme {
+    let theme = Theme {
         roots: bases.iter().map(|base| base.join(name)).collect(),
         dirs,
-        files: HashMap::new(),
+        files: OnceLock::new(),
     };
-    for (dir, sub) in (0..).zip(&theme.dirs) {
-        for (root, path) in (0..).zip(&theme.roots) {
-            let Ok(entries) = std::fs::read_dir(path.join(&sub.name)) else {
-                continue;
-            };
-            for file in entries.flatten().map(|e| e.file_name()) {
-                let Some((stem, ext)) = file.to_str().and_then(|f| f.rsplit_once('.')) else {
-                    continue;
-                };
-                if stem.is_empty() || !matches!(ext, "png" | "svg") {
-                    continue;
-                }
-                let icon = IconFile {
-                    dir,
-                    root,
-                    svg: ext == "svg",
-                };
-                match theme.files.get_mut(stem) {
-                    // The first file of a name in a directory wins.
-                    Some(icons) if icons.last().is_some_and(|i| i.dir == dir) => {}
-                    Some(icons) => icons.push(icon),
-                    None => {
-                        theme.files.insert(stem.into(), vec![icon]);
-                    }
-                }
-            }
-        }
-    }
     Some((theme, list("Inherits")))
 }
 
@@ -203,17 +224,7 @@ fn base_dirs() -> Vec<PathBuf> {
         .map(|h| h.join(".icons"))
         .into_iter()
         .collect();
-    out.extend(dirs::data_dir().map(|d| d.join("icons")));
-    let shared = std::env::var("XDG_DATA_DIRS")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    out.extend(
-        shared
-            .split(':')
-            .filter(|s| !s.is_empty())
-            .map(|d| Path::new(d).join("icons")),
-    );
+    out.extend(data_dirs().into_iter().map(|d| d.join("icons")));
     out
 }
 

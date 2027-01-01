@@ -2,14 +2,17 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use gpui::{div, point, prelude::*, px, rgba, App, BoxShadow, Context, Div, FontWeight, Window};
+use gpui::{div, point, prelude::*, px, rgba, App, BoxShadow, Context, Div, Window};
 use lark::ops::MoveSources;
 
 use super::actions::{trash_spot, Clip, TrashSpot};
 use super::browser::Browser;
 use super::drag::dragging_files;
 use super::motion::{self, Presence, Rect, SpringRect};
-use super::widgets::tip;
+use super::widgets::controls::STRONG;
+use super::widgets::nav_row::nav_label;
+use super::widgets::text_button::{disabled_text_button, text_button};
+use super::widgets::{tip, CONTROL_GLYPH};
 use crate::browse::{
     format,
     listing::{read_entry, Entry},
@@ -120,12 +123,32 @@ fn prepare(
     Ok(plan)
 }
 
+/// The tray's height with files in it: a line for them over its two verbs.
+const HEIGHT: f32 = 88.;
+const EMPTY_HEIGHT: f32 = 56.;
+/// How many of the held files the stack shows, the last ones held.
+const STACK: usize = 3;
+const NO_DESTINATION: &str = "Choose a destination folder";
+const FOOT: f32 = 12.;
+const PAD: f32 = 6.;
+/// Shown around the tray as files are dragged, and always part of its size.
+const OUTLINE: f32 = 1.5;
+/// The fan of held files: a card, and how far each one before it is offset.
+const CARD_W: f32 = 38.;
+const CARD_H: f32 = 29.;
+const FAN_X: f32 = 7.;
+const FAN_Y: f32 = 4.;
+/// How far below its place the tray starts as it arrives.
+const RISE: f32 = 10.;
+
+/// Where the tray's top card is drawn.
 fn anchor(window: &Window) -> Rect {
+    let bottom = f32::from(window.viewport_size().height) - FOOT;
     Rect {
-        x: 22.,
-        y: f32::from(window.viewport_size().height) - 64.,
-        width: 38.,
-        height: 29.,
+        x: 24.,
+        y: bottom - HEIGHT + OUTLINE + PAD,
+        width: CARD_W,
+        height: CARD_H,
     }
 }
 
@@ -134,8 +157,8 @@ fn pointer(window: &Window) -> Rect {
     Rect {
         x: f32::from(p.x) - 19.,
         y: f32::from(p.y) - 14.,
-        width: 38.,
-        height: 29.,
+        width: CARD_W,
+        height: CARD_H,
     }
 }
 
@@ -205,7 +228,7 @@ impl Browser {
                             x: b.left().into(),
                             y: b.top().into(),
                             width: b.size.width.into(),
-                            height: (f32::from(b.size.height) - 42.).max(1.),
+                            height: (f32::from(b.size.height) - super::grid::CAPTION_H).max(1.),
                         }
                     } else {
                         Rect {
@@ -224,7 +247,7 @@ impl Browser {
 
     pub(super) fn drop_here(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.writable() {
-            return self.show_notice("Choose a destination folder".into(), false, cx);
+            return self.show_notice(NO_DESTINATION.into(), false, cx);
         }
         window.focus(&self.files_focus);
         self.drop_tray(self.pane.dir.clone(), cut, window, cx);
@@ -313,6 +336,15 @@ impl Browser {
         );
     }
 
+    /// Asks for pictures of the files the stack shows, which may never have
+    /// been on screen.
+    pub(super) fn request_tray_thumbs(&mut self, cx: &mut Context<Self>) {
+        for entry in self.tray.entries.iter().rev().take(STACK) {
+            self.thumbs.request_for(entry);
+        }
+        self.pump_thumbs(cx);
+    }
+
     fn card(&self, entry: &Entry, r: Rect) -> Div {
         let (art, w, h) = self.item_art(entry, r.width, r.height);
         let photo = self.thumbs.get(&entry.path, entry.modified).is_some();
@@ -356,66 +388,57 @@ impl Browser {
         cards
     }
 
+    /// The held files on one plate: a fanned stack with their count, over the
+    /// two ways to drop them here. While files are dragged and none are held,
+    /// an empty slot.
     pub(super) fn render_tray(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         let dragging = dragging_files(cx);
         let empty = self.tray.is_empty();
-        let state = window.use_keyed_state("tray", cx, |_, cx| {
-            (Presence::hidden(), Presence::hidden(), cx.focus_handle())
-        });
-        let (opacity, outline, focus) = state.update(cx, |(tray, target, focus), cx| {
+        let state =
+            window.use_keyed_state("tray", cx, |_, _| (Presence::hidden(), Presence::hidden()));
+        let (arrived, outline) = state.update(cx, |(tray, target), cx| {
             tray.set(dragging || !empty);
             target.set(dragging);
-            (
-                tray.tick(window, cx),
-                target.tick(window, cx),
-                focus.clone(),
-            )
+            (tray.tick(window, cx), target.tick(window, cx))
         });
-        let opacity = opacity?;
-        let controls_opacity = if focus.contains_focused(window, cx) {
-            1.
-        } else {
-            0.
-        };
+        let arrived = arrived?;
         let t = &self.theme;
-        let mut row = div()
+        let mut plate = div()
             .id("tray-target")
-            .group("tray")
-            .track_focus(&focus)
             .flex()
-            .items_center()
+            .flex_col()
+            .justify_between()
             .size_full()
+            .p(px(PAD))
             .rounded(px(6.))
-            .border(px(1.5))
+            .border(px(OUTLINE))
             .border_dashed()
-            .border_color(t.fg2.opacity(outline.unwrap_or_default()))
-            .pl(px(8.))
-            .pr(px(6.))
-            .gap(px(12.));
+            .border_color(t.glass_fg2.opacity(outline.unwrap_or_default()));
         if empty {
-            row = row
+            plate = plate
+                .items_center()
                 .justify_center()
-                .text_color(t.fg2)
+                .text_color(t.glass_fg2)
                 .text_size(px(13.))
                 .when(outline.is_some(), |d| d.child("Hold here"));
         } else {
+            let held = self.tray.entries.len();
             let cards = self
                 .tray
                 .entries
                 .iter()
                 .rev()
-                .take(3)
+                .take(STACK)
                 .enumerate()
                 .rev()
                 .map(|(i, e)| {
-                    let left = self.tray.entries.len().min(3) - 1 - i;
                     self.card(
                         e,
                         Rect {
-                            x: left as f32 * 7.,
-                            y: i as f32 * 5.,
-                            width: 38.,
-                            height: 29.,
+                            x: (held.min(STACK) - 1 - i) as f32 * FAN_X,
+                            y: i as f32 * FAN_Y,
+                            width: CARD_W,
+                            height: CARD_H,
                         },
                     )
                 });
@@ -423,12 +446,8 @@ impl Browser {
                 .id("tray-stack")
                 .relative()
                 .flex_none()
-                .w(px(if self.sidebar_width() < px(200.) {
-                    46.
-                } else {
-                    52.
-                }))
-                .h(px(42.))
+                .w(px(CARD_W + 2. * FAN_X))
+                .h(px(CARD_H + 2. * FAN_Y))
                 .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
                     window.prevent_default()
                 })
@@ -440,86 +459,64 @@ impl Browser {
                         .inset_0()
                         .cursor(gpui::CursorStyle::OpenHand),
                 );
-            let (ink, hover) = (t.fg, t.hover);
+            let stack = self.file_source(stack, None, cx);
+            let writable = self.writable();
             let verb = |label: &'static str, cut| {
-                div()
-                    .id(label)
-                    .tab_index(0)
-                    .flex()
-                    .items_center()
-                    .h(px(22.))
-                    .px(px(4.))
-                    .text_size(px(12.))
-                    .text_color(t.fg2)
-                    .rounded(px(5.))
-                    .hover(move |d| d.text_color(ink).bg(hover))
-                    .focus(|d| d.underline().text_color(ink))
-                    .child(label)
-                    .on_click(
+                let button = if writable {
+                    text_button(label, label, t).on_click(
                         cx.listener(move |this, _, window, cx| this.drop_here(cut, window, cx)),
                     )
+                } else {
+                    disabled_text_button(label, label, NO_DESTINATION, t)
+                };
+                button.flex_1().px(px(2.))
             };
-            let narrow = self.sidebar_width() < px(200.);
-            let controls = div()
-                .id("tray-verbs")
-                .flex()
-                .gap(px(2.))
-                .ml(px(-6.))
-                .mt(px(2.))
-                .when(narrow, |d| d.flex_col())
-                .opacity(controls_opacity)
-                .group_hover("tray", |s| s.opacity(1.))
-                .whitespace_nowrap()
-                .child(verb("Drop here", false))
-                .child(verb("Move here", true));
-            row = row
-                .child(self.file_source(stack, None, cx))
+            plate = plate
+                .bg(t.hover)
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(stack)
                         .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(format::items(self.tray.entries.len())),
+                            nav_label(format::items(held))
+                                .flex_1()
+                                .min_w_0()
+                                .font_weight(STRONG),
                         )
-                        .child(controls),
+                        .child(
+                            self.row_button("tray-empty".into(), "close", CONTROL_GLYPH)
+                                .tab_index(0)
+                                .tooltip(tip("Empty the tray", t))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if !this.tray.checking {
+                                        this.tray = Tray::default();
+                                        window.focus(&this.files_focus);
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
                 )
                 .child(
-                    self.row_button("tray-empty".into(), "close", 12.)
-                        .absolute()
-                        .right(px(2.))
-                        .top(px(1.))
-                        .tab_index(0)
-                        .opacity(controls_opacity)
-                        .group_hover("tray", |s| s.opacity(1.))
-                        .focus(|s| s.opacity(1.).bg(hover))
-                        .tooltip(tip("Empty the tray", t))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if !this.tray.checking {
-                                this.tray = Tray::default();
-                                window.focus(&this.files_focus);
-                                cx.notify();
-                            }
-                        })),
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .child(verb("Drop here", false))
+                        .child(verb("Move here", true)),
                 );
         }
         Some(
             div()
+                .relative()
+                .top(px(RISE * (1. - arrived)))
                 .flex_none()
                 .ml(px(8.))
                 .mr(px(4.))
-                .mb(px(14.))
-                .mt(px(10.))
-                .h(px(if self.sidebar_width() < px(200.) {
-                    78.
-                } else {
-                    62.
-                }))
-                .opacity(opacity)
-                .child(self.tray_target(row, cx)),
+                .mb(px(FOOT))
+                .h(px(if empty { EMPTY_HEIGHT } else { HEIGHT }))
+                .opacity(arrived)
+                .child(self.tray_target(plate, cx)),
         )
     }
 }
@@ -527,12 +524,35 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::browser::trash_files;
+    use crate::ui::{browser::trash_files, test_window};
     use std::fs;
 
     fn hold(tray: &mut Tray, entry: Entry) -> Result<(), &'static str> {
         let sources = MoveSources::capture_held(std::slice::from_ref(&entry.path));
         tray.hold(vec![entry], sources)
+    }
+
+    #[test]
+    fn the_stack_gets_pictures_of_files_that_were_never_on_screen() {
+        if !test_window::alone(
+            "ui::tray::tests::the_stack_gets_pictures_of_files_that_were_never_on_screen",
+        ) {
+            return;
+        }
+        let dir = test_window::folder(&[]);
+        for n in 100..400 {
+            let path = dir.join(format!("{n}.png"));
+            image::RgbImage::new(4, 4).save(path).unwrap();
+        }
+        let mut app = gpui::TestAppContext::single();
+        let (browser, window) = test_window::open(&mut app, dir.clone());
+        window.simulate_keystrokes("ctrl-a ctrl-shift-c");
+        window.run_until_parked();
+        browser.read_with(window, |browser, _| {
+            let last = browser.tray.entries.last().unwrap();
+            assert_eq!(last.path, dir.join("399.png"));
+            assert!(browser.thumbs.get(&last.path, last.modified).is_some());
+        });
     }
 
     #[test]

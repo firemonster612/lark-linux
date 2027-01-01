@@ -4,19 +4,19 @@
 //! DOCX files try WordCraft before LibreOffice. Other office files use
 //! LibreOffice. A DOCX can still show its text if the conversion fails.
 //!
-//! What the preview makes lives in a private temporary folder that goes with
-//! the view, and dropping the view stops any helper still running.
+//! Conversions live in a private temporary folder that goes with the view, and
+//! dropping the view stops any helper still running.
 
 mod convert;
 mod docx;
 mod layout;
 mod toolbar;
 use layout::{fit_scale, paint_dpi, Layout};
-use toolbar::{floating, pill};
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::ops::RangeInclusive;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -24,13 +24,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use gpui::{
-    canvas, div, img, list, point, prelude::*, px, rgb, AnyElement, BoxShadow, Context, Entity,
-    FontWeight, ListAlignment, ListState, ObjectFit, Pixels, Resource, RetainAllImageCache,
-    ScrollHandle, ScrollWheelEvent, SharedString, Size, Window,
+    canvas, div, img, list, point, prelude::*, px, rgb, AnyElement, BoxShadow, Context, FontWeight,
+    ImageSource, ListAlignment, ListState, ObjectFit, Pixels, RenderImage, ScrollHandle,
+    ScrollWheelEvent, SharedString, Size, Task, Window,
 };
 use tempfile::TempDir;
 
 use self::convert::NO_OFFICE;
+use super::retired::Retired;
+use super::viewer_bar::{bar, FRAME_R};
 use crate::ui::scroll;
 use crate::ui::theme::Theme;
 use crate::ui::widgets::body_text;
@@ -42,8 +44,6 @@ const OFFICE_EXTS: &[&str] = &[
 /// Space around the pages, and between them.
 const PAD: f32 = 24.;
 const GAP: f32 = 16.;
-/// Room under the last page so the toolbar never covers it.
-const BOTTOM: f32 = 76.;
 /// Logical pixels per point at 100%.
 const ACTUAL: f32 = 96. / 72.;
 const ZOOM_STEPS: &[f32] = &[
@@ -70,14 +70,24 @@ fn extension(path: &Path) -> String {
 pub(super) struct Document {
     pub(super) theme: Theme,
     state: State,
-    work: Option<Arc<Work>>,
-    /// Set on drop, so running helpers are killed.
-    cancel: Arc<AtomicBool>,
+    _work: Option<Work>,
+    _load: Job,
     scroll: ScrollHandle,
     zoom: Zoom,
     /// The view's size at the last paint.
     view: Rc<Cell<Size<Pixels>>>,
-    images: Entity<RetainAllImageCache>,
+}
+
+/// Work on a worker thread. Dropping it drops the result and kills the helper.
+struct Job {
+    cancel: Arc<AtomicBool>,
+    _task: Task<()>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 enum State {
@@ -104,18 +114,14 @@ struct Pages {
     /// Each page's size in points.
     sizes: Vec<(f32, f32)>,
     painted: HashMap<usize, Painted>,
-    busy: HashSet<usize>,
+    busy: HashMap<usize, Job>,
     failed: HashSet<usize>,
-    /// Pictures no page draws any more, to drop from the image cache.
-    stale: Vec<PathBuf>,
+    retired: Retired,
 }
 
 struct Painted {
     dpi: u32,
-    png: PathBuf,
-    /// The coarser picture this one replaced, drawn beneath it so the page
-    /// doesn't flash blank while the new one decodes.
-    under: Option<PathBuf>,
+    image: Arc<RenderImage>,
 }
 
 enum Loaded {
@@ -124,18 +130,17 @@ enum Loaded {
     Failed(&'static str),
 }
 
-/// The private folder for one preview. The last owner to let go removes it
-/// on a worker thread.
+/// The private folder for one conversion, removed on a worker thread.
 struct Work(Option<TempDir>);
 
 impl Work {
-    fn new() -> Option<Arc<Work>> {
+    fn new() -> Option<Work> {
         let dir = tempfile::Builder::new()
             .prefix("lark-document-")
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
             .ok()?;
-        Some(Arc::new(Work(Some(dir))))
+        Some(Work(Some(dir)))
     }
 
     fn path(&self) -> &Path {
@@ -151,28 +156,22 @@ impl Drop for Work {
     }
 }
 
-impl Drop for Document {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-}
-
 /// Blocking: measures a PDF, or converts an office file and measures that.
-fn load(path: &Path, cancel: &AtomicBool) -> (Loaded, Option<Arc<Work>>) {
+fn load(path: &Path, cancel: &AtomicBool) -> (Loaded, Option<Work>) {
+    let ext = extension(path);
+    if ext == "pdf" {
+        let loaded = match convert::page_sizes(path, cancel) {
+            Some(sizes) => Loaded::Pages(path.to_path_buf(), sizes),
+            None => Loaded::Failed("Can't read this PDF"),
+        };
+        return (loaded, None);
+    }
     let Some(work) = Work::new() else {
         return (Loaded::Failed("Can't prepare the preview"), None);
     };
-    let ext = extension(path);
-    let loaded = if ext == "pdf" {
-        match convert::page_sizes(path, cancel) {
-            Some(sizes) => Loaded::Pages(path.to_path_buf(), sizes),
-            None => Loaded::Failed("Can't read this PDF"),
-        }
-    } else {
-        match convert::office_pages(path, &ext, work.path(), cancel) {
-            Ok((pdf, sizes)) => Loaded::Pages(pdf, sizes),
-            Err(why) => fallback(path, why),
-        }
+    let loaded = match convert::office_pages(path, &ext, work.path(), cancel) {
+        Ok((pdf, sizes)) => Loaded::Pages(pdf, sizes),
+        Err(why) => fallback(path, why),
     };
     (loaded, Some(work))
 }
@@ -206,37 +205,45 @@ impl Document {
         } else {
             "Converting document…"
         };
-        cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let (loaded, work) = cx
                 .background_executor()
                 .spawn(async move { load(&path, &flag) })
                 .await;
             this.update(cx, |this, cx| this.loaded(loaded, work, cx))
                 .ok();
+        });
+        cx.on_release(|this, cx| {
+            if let State::Pages(pages) = &mut this.state {
+                let shown = pages.painted.drain().map(|(_, painted)| painted.image);
+                pages.retired.release(shown, cx);
+            }
         })
         .detach();
         Document {
             theme,
             state: State::Loading(loading),
-            work: None,
-            cancel,
+            _work: None,
+            _load: Job {
+                cancel,
+                _task: task,
+            },
             scroll: ScrollHandle::new(),
             zoom: Zoom::Fit,
             view: Rc::default(),
-            images: RetainAllImageCache::new(cx),
         }
     }
 
-    fn loaded(&mut self, loaded: Loaded, work: Option<Arc<Work>>, cx: &mut Context<Self>) {
-        self.work = work;
+    fn loaded(&mut self, loaded: Loaded, work: Option<Work>, cx: &mut Context<Self>) {
+        self._work = work;
         self.state = match loaded {
             Loaded::Pages(pdf, sizes) => State::Pages(Pages {
                 pdf,
                 sizes,
                 painted: HashMap::new(),
-                busy: HashSet::new(),
+                busy: HashMap::new(),
                 failed: HashSet::new(),
-                stale: Vec::new(),
+                retired: Retired::default(),
             }),
             Loaded::Text(text, note) => State::Text {
                 list: ListState::new(text.paragraphs.len() + 1, ListAlignment::Top, px(600.)),
@@ -361,85 +368,80 @@ impl Document {
         cx.stop_propagation();
     }
 
-    /// Starts painting pages in and near the view at the resolution the zoom
-    /// needs, and lets go of pictures far from it.
-    fn paint_visible(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let scale = self.scale_at(self.zoom);
+    /// The pages in view and one on each side.
+    fn near(&self, layout: &Layout) -> RangeInclusive<usize> {
         let (_, view_h) = self.view_size();
         let (_, y) = self.scroll_pos();
+        let last = layout.page_at(y + view_h) + 1;
+        layout.page_at(y).saturating_sub(1)..=last.min(layout.tops.len() - 1)
+    }
+
+    /// Starts painting pages in and near the view at the resolution the zoom
+    /// needs, and lets go of paintings far from it.
+    fn paint_visible(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let scale = self.scale_at(self.zoom);
         let device = scale * window.scale_factor();
-        let (Some(work), State::Pages(pages)) = (self.work.clone(), &mut self.state) else {
+        let near = match &self.state {
+            State::Pages(pages) => self.near(&Layout::new(&pages.sizes, scale)),
+            _ => return,
+        };
+        let State::Pages(pages) = &mut self.state else {
             return;
         };
-        let layout = Layout::new(&pages.sizes, scale);
-        let last_page = pages.sizes.len() - 1;
-        let first = layout.page_at(y).saturating_sub(1);
-        let last = (layout.page_at(y + view_h) + 1).min(last_page);
-
-        let far: Vec<usize> = pages
-            .painted
-            .keys()
-            .copied()
-            .filter(|&ix| ix + KEEP < first || ix > last + KEEP)
-            .collect();
-        for ix in far {
-            let painted = pages.painted.remove(&ix).expect("listed above");
-            pages
-                .stale
-                .extend([Some(painted.png), painted.under].into_iter().flatten());
+        for image in pages.retired.next_render() {
+            window.drop_image(image).ok();
         }
-        for png in pages.stale.drain(..) {
-            let resource = Resource::Path(png.as_path().into());
-            self.images
-                .update(cx, |images, cx| images.remove(&resource, window, cx));
-            cx.background_executor()
-                .spawn(async move { std::fs::remove_file(png) })
-                .detach();
+        let kept = near.start().saturating_sub(KEEP)..=near.end() + KEEP;
+        for (_, painted) in pages.painted.extract_if(|ix, _| !kept.contains(ix)) {
+            pages.retired.push(painted.image);
         }
+        pages.busy.retain(|ix, _| near.contains(ix));
 
-        for ix in first..=last {
+        for ix in near {
             if pages.busy.len() >= PAINTERS {
                 break;
             }
             let (w, h) = pages.sizes[ix];
             let dpi = paint_dpi(device, w.max(h));
             let sharp = pages.painted.get(&ix).is_some_and(|p| p.dpi >= dpi);
-            if sharp || pages.busy.contains(&ix) || pages.failed.contains(&ix) {
+            if sharp || pages.busy.contains_key(&ix) || pages.failed.contains(&ix) {
                 continue;
             }
-            pages.busy.insert(ix);
             let pdf = pages.pdf.clone();
-            let png = work.path().join(format!("page-{ix}-{dpi}.png"));
-            let (cancel, work) = (self.cancel.clone(), work.clone());
-            cx.spawn(async move |this, cx| {
-                let job = png.clone();
-                let ok = cx
+            let cancel = Arc::new(AtomicBool::new(false));
+            let flag = cancel.clone();
+            let task = cx.spawn(async move |this, cx| {
+                let image = cx
                     .background_executor()
-                    .spawn(async move {
-                        let _work = work;
-                        convert::render_page(&pdf, ix + 1, dpi, &job, &cancel)
-                    })
+                    .spawn(async move { convert::render_page(&pdf, ix + 1, dpi, &flag) })
                     .await;
-                this.update(cx, |this, cx| this.painted(ix, dpi, ok.then_some(png), cx))
+                this.update(cx, |this, cx| this.painted(ix, dpi, image, cx))
                     .ok();
-            })
-            .detach();
+            });
+            let job = Job {
+                cancel,
+                _task: task,
+            };
+            pages.busy.insert(ix, job);
         }
     }
 
-    fn painted(&mut self, ix: usize, dpi: u32, png: Option<PathBuf>, cx: &mut Context<Self>) {
+    fn painted(
+        &mut self,
+        ix: usize,
+        dpi: u32,
+        image: Option<Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) {
         let State::Pages(pages) = &mut self.state else {
             return;
         };
         pages.busy.remove(&ix);
-        match png {
-            Some(png) => {
-                let old = pages.painted.remove(&ix);
-                let under = old.map(|old| {
-                    pages.stale.extend(old.under);
-                    old.png
-                });
-                pages.painted.insert(ix, Painted { dpi, png, under });
+        match image {
+            Some(image) => {
+                if let Some(old) = pages.painted.insert(ix, Painted { dpi, image }) {
+                    pages.retired.push(old.image);
+                }
             }
             None => {
                 pages.failed.insert(ix);
@@ -457,25 +459,25 @@ impl Document {
         let t = &self.theme;
         let scale = self.scale_at(self.zoom);
         let layout = Layout::new(&pages.sizes, scale);
-        let (view_w, _) = self.view_size();
-        let sheets = pages.sizes.iter().enumerate().map(|(ix, &(w, h))| {
+        let content_w = layout.width(self.view_size().0);
+        let sheets = self.near(&layout).map(|ix| {
+            let (w, h) = pages.sizes[ix];
+            let width = (w * scale).round();
             let sheet = div()
-                .relative()
-                .flex_none()
-                .w(px((w * scale).round()))
+                .absolute()
+                .left(px(((content_w - width) / 2.).round()))
+                .top(px(layout.tops[ix]))
+                .w(px(width))
                 .h(px((h * scale).round()))
                 .bg(gpui::white())
                 .shadow(page_shadow());
-            let picture = |png: &PathBuf| {
-                img(png.clone())
-                    .absolute()
-                    .size_full()
-                    .object_fit(ObjectFit::Fill)
-            };
             match pages.painted.get(&ix) {
-                Some(p) => sheet
-                    .children(p.under.as_ref().map(picture))
-                    .child(picture(&p.png)),
+                Some(p) => sheet.child(
+                    img(ImageSource::Render(p.image.clone()))
+                        .absolute()
+                        .size_full()
+                        .object_fit(ObjectFit::Fill),
+                ),
                 None => sheet.flex().items_center().justify_center().child(
                     div().text_size(px(12.)).text_color(rgb(0x9aa1ab)).child(
                         if pages.failed.contains(&ix) {
@@ -488,36 +490,55 @@ impl Document {
             }
         });
         let content = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(GAP))
-            .w(px(layout.width(view_w)))
-            .pt(px(PAD))
-            .pb(px(BOTTOM))
-            .image_cache(self.images.clone())
+            .relative()
+            .w(px(content_w))
+            .h(px(layout.height))
             .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
                 if event.modifiers.control {
                     this.wheel_zoom(event, cx);
                 }
             }))
             .children(sheets);
+        let pages = scroll::vertical(
+            div()
+                .id("document-pages")
+                .size_full()
+                .overflow_x_scroll()
+                .child(content),
+            Some(&self.scroll),
+            t.fg,
+        );
+        self.over_bar(pages, self.toolbar(cx))
+    }
+
+    /// `body` above `bar`. The pages are laid out for the room `body` gets.
+    fn over_bar(&self, body: impl IntoElement, bar: impl IntoElement) -> AnyElement {
+        let view = self.view.clone();
+        let measure = canvas(
+            move |bounds, window, _| {
+                if view.get() != bounds.size {
+                    view.set(bounds.size);
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        );
         div()
             .size_full()
-            .child(scroll::vertical(
+            .flex()
+            .flex_col()
+            .child(
                 div()
-                    .id("document-pages")
-                    .size_full()
-                    .overflow_x_scroll()
-                    .child(content),
-                Some(&self.scroll),
-                t.fg,
-            ))
-            .child(self.toolbar(cx))
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(measure.absolute().size_full())
+                    .child(body),
+            )
+            .child(bar)
             .into_any_element()
     }
 
-    /// The floating page and zoom controls.
     fn render_text(&self) -> AnyElement {
         let State::Text {
             text,
@@ -559,25 +580,16 @@ impl Document {
                 .w_full()
                 .flex()
                 .justify_center()
-                .when(ix == 0, |row| row.pt(px(PAD + 32.)))
+                .when(ix == 0, |row| row.pt(px(PAD)))
                 .when(ix == count, |row| row.pb(px(PAD)))
                 .child(sheet.when(ix == 0, |s| s.pt(px(40.)).rounded_t(px(3.))))
                 .into_any_element()
         })
         .size_full();
-        div()
-            .size_full()
-            .child(body)
-            .child(
-                floating().top(px(12.)).child(
-                    pill(t)
-                        .px(px(12.))
-                        .text_size(px(12.))
-                        .text_color(t.fg2)
-                        .child(body_text("document-note", *note, t)),
-                ),
-            )
-            .into_any_element()
+        let note = bar(t)
+            .justify_center()
+            .child(body_text("document-note", *note, t));
+        self.over_bar(body, note)
     }
 }
 
@@ -598,25 +610,11 @@ impl Render for Document {
             State::Pages(_) => self.render_pages(cx),
             State::Text { .. } => self.render_text(),
         };
-        let view = self.view.clone();
         div()
-            .relative()
             .size_full()
             .overflow_hidden()
-            .bg(t.preview_body)
-            .child(
-                canvas(
-                    move |bounds, window, _| {
-                        if view.get() != bounds.size {
-                            view.set(bounds.size);
-                            window.request_animation_frame();
-                        }
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            )
+            .rounded(px(FRAME_R))
+            .bg(t.paper_low)
             .child(body)
     }
 }
@@ -667,7 +665,6 @@ fn page_shadow() -> Vec<BoxShadow> {
     ]
 }
 
-/// A full-width strip that centers what floats in it.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -688,6 +685,8 @@ mod tests {
         let never = AtomicBool::new(false);
         let (loaded, work) = load(&dir.path().join("nothing.pdf"), &never);
         assert!(matches!(loaded, Loaded::Failed("Can't read this PDF")));
+        assert!(work.is_none());
+        let (_, work) = load(&dir.path().join("nothing.docx"), &never);
         let work_dir = work.as_ref().unwrap().path().to_path_buf();
         assert!(work_dir.is_dir());
         drop(work);
@@ -706,26 +705,26 @@ mod tests {
         };
         assert_eq!((from, sizes.len()), (pdf, 2));
 
-        if convert::office().is_none() {
-            let docx = dir.path().join("a.docx");
-            let mut zip = zip::ZipWriter::new(std::fs::File::create(&docx).unwrap());
-            zip.start_file(
-                "word/document.xml",
-                zip::write::SimpleFileOptions::default(),
-            )
-            .unwrap();
-            std::io::Write::write_all(
-                &mut zip,
-                b"<w:document><w:body><w:p><w:r><w:t>Hi</w:t></w:r></w:p></w:body></w:document>",
-            )
-            .unwrap();
-            zip.finish().unwrap();
-            let Loaded::Text(text, note) = fallback(&docx, NO_OFFICE) else {
-                panic!("expected text");
-            };
-            assert_eq!(text.paragraphs[0].text, "Hi");
-            assert!(note.contains("Install LibreOffice"));
+        let docx = dir.path().join("a.docx");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&docx).unwrap());
+        zip.start_file(
+            "word/document.xml",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        std::io::Write::write_all(
+            &mut zip,
+            b"<w:document><w:body><w:p><w:r><w:t>Hi</w:t></w:r></w:p></w:body></w:document>",
+        )
+        .unwrap();
+        zip.finish().unwrap();
+        let Loaded::Text(text, note) = fallback(&docx, NO_OFFICE) else {
+            panic!("expected text");
+        };
+        assert_eq!(text.paragraphs[0].text, "Hi");
+        assert!(note.contains("Install LibreOffice"));
 
+        if convert::office().is_none() {
             let odt = dir.path().join("a.odt");
             std::fs::write(&odt, b"not really").unwrap();
             assert!(matches!(load(&odt, &never).0, Loaded::Failed(NO_OFFICE)));

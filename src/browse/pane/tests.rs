@@ -7,6 +7,7 @@ fn entry(name: &str, is_dir: bool) -> Entry {
         is_dir,
         size: name.len() as u64,
         modified: None,
+        broken: false,
     }
 }
 
@@ -77,15 +78,66 @@ fn filter_drops_hidden_selection() {
 }
 
 #[test]
+fn losing_the_lead_hands_it_to_the_first_selected_entry() {
+    let all: Vec<String> = (0..40).map(|i| format!("{i:02}.txt")).collect();
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    let mut p = loaded_pane(&all);
+    p.select_all();
+    p.click(0, true, false);
+    assert_eq!(p.lead_entry().unwrap().name, "01.txt");
+    p.relist(listing(&all[2..]), Display::default());
+    assert_eq!(p.lead_entry().unwrap().name, "02.txt");
+}
+
+#[test]
+fn whatever_changes_the_selected_paths_is_counted() {
+    let mut p = loaded_pane(&["a.txt", "b.txt", "c.txt"]);
+    let mut last = (Counted::changes(&p.selected), p.lasting_selection());
+    let mut step = |what: &str, p: &mut Pane, change: &dyn Fn(&mut Pane)| {
+        change(p);
+        let now = (Counted::changes(&p.selected), p.lasting_selection());
+        assert!(now.0 > last.0 || now.1 == last.1, "{what} went unseen");
+        last = now;
+    };
+    step("select all", &mut p, &|p| p.select_all());
+    step("click", &mut p, &|p| p.click(1, true, false));
+    step("extend", &mut p, &|p| p.move_to(2, true));
+    step("sort", &mut p, &|p| {
+        p.refresh(Display {
+            sort: Sort {
+                key: SortKey::Name,
+                ascending: false,
+            },
+            ..Display::default()
+        })
+    });
+    step("relist", &mut p, &|p| {
+        p.relist(listing(&["0.txt", "b.txt"]), Display::default())
+    });
+    step("filter", &mut p, &|p| {
+        p.set_filter("0".into(), Display::default())
+    });
+    step("no filter", &mut p, &|p| {
+        p.set_filter(String::new(), Display::default())
+    });
+    step("reload", &mut p, &|p| {
+        p.reload(0);
+    });
+    step("load", &mut p, &|p| {
+        let g = p.generation();
+        p.loaded(g, Ok(listing(&["b.txt"])), Display::default());
+    });
+    step("leave", &mut p, &|p| {
+        p.navigate("/e".into(), Pick::Nothing, 0);
+    });
+}
+
+#[test]
 fn clearing_a_filter_restores_paths_after_a_relist() {
     let mut p = loaded_pane(&["a.txt", "b.txt"]);
     p.move_to(1, false);
     p.set_filter("a".into(), Display::default());
-    p.relist(
-        listing(&["b.txt", "a.txt"]),
-        vec![None; 2],
-        Display::default(),
-    );
+    p.relist(listing(&["b.txt", "a.txt"]), Display::default());
     p.set_filter(String::new(), Display::default());
     assert_eq!(selected(&p), ["b.txt"]);
 }
@@ -97,11 +149,7 @@ fn clearing_a_filter_restores_the_original_lead_and_anchor() {
     p.move_to(0, false);
     p.move_to(1, true);
     p.set_filter("gamma".into(), display);
-    p.relist(
-        listing(&["alpha.txt", "gamma.txt", "beta.txt"]),
-        vec![None; 3],
-        display,
-    );
+    p.relist(listing(&["alpha.txt", "gamma.txt", "beta.txt"]), display);
     p.set_filter(String::new(), display);
     assert_eq!(selected(&p), ["alpha.txt", "beta.txt"]);
     assert_eq!(p.lead_entry().unwrap().name, "beta.txt");
@@ -238,6 +286,23 @@ fn search_survives_reload_and_filter_but_not_navigation() {
 }
 
 #[test]
+fn only_a_search_past_the_folder_reads_many() {
+    let mut p = loaded_pane(&["a.txt"]);
+    assert!(p.lists_one_folder());
+    for scope in [Scope::Folder, Scope::Subfolders, Scope::Home] {
+        p.start_search(Criteria {
+            scope,
+            ..Criteria::default()
+        });
+        assert_eq!(p.lists_one_folder(), scope == Scope::Folder, "{scope:?}");
+    }
+    p.end_search();
+    p.set_filter("a".into(), Display::default());
+    p.change_scope(true);
+    assert!(!p.lists_one_folder());
+}
+
+#[test]
 fn ending_a_search_shows_the_folder_without_leftover_text() {
     let mut p = loaded_pane(&["a.txt", "b.md"]);
     p.start_search(Criteria::named("a"));
@@ -272,6 +337,19 @@ fn reload_before_a_successful_load_still_selects_the_picked_path() {
     let g = p.reload(0);
     p.loaded(g, Ok(listing(&["a.txt", "b.txt"])), Display::default());
     assert_eq!(selected(&p), ["b.txt"]);
+}
+
+#[test]
+fn reload_before_a_load_keeps_the_scroll_position_to_restore() {
+    let mut p = Pane::new("/d".into(), Pick::Nothing);
+    p.scroll_on_load(12);
+    assert_eq!(p.scroll_to_come(), Some(12));
+    let g = p.reload(0);
+    let top = p.loaded(g, Ok(listing(&["a.txt"])), Display::default());
+    assert_eq!(top, Some(12));
+    assert_eq!(p.scroll_to_come(), None);
+    assert_eq!(p.reload(3), g + 1);
+    assert_eq!(p.scroll_to_come(), Some(3));
 }
 
 #[test]
@@ -350,13 +428,49 @@ fn relist_keeps_filter_and_selection_of_entries_that_remain() {
 
     // b.txt is gone and a new file sorts first, shifting every index.
     let fresh = listing(&["0.txt", "a.txt", "c.txt", "d.md"]);
-    p.relist(fresh, vec![None; 4], Display::default());
+    p.relist(fresh, Display::default());
     assert_eq!(p.generation(), generation);
     assert_eq!(p.filter, "txt");
     assert_eq!(names(&p), ["0.txt", "a.txt", "c.txt"]);
     assert_eq!(selected(&p), ["c.txt"]);
     assert_eq!(p.lead_entry().unwrap().name, "c.txt");
     assert_eq!(p.counts.len(), 4);
+}
+
+#[test]
+fn counts_follow_their_folders_through_a_relist() {
+    let at = |secs| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+    let folders = |folders: &[(&str, u64)]| Listing {
+        entries: folders
+            .iter()
+            .map(|&(name, secs)| Entry {
+                modified: at(secs),
+                ..entry(name, true)
+            })
+            .collect(),
+        free_bytes: None,
+    };
+    let mut p = Pane::new("/d".into(), Pick::Nothing);
+    p.loaded(
+        0,
+        Ok(folders(&[("a", 1), ("b", 1), ("c", 1)])),
+        Display::default(),
+    );
+    let first = p.listing.clone().unwrap();
+    assert!(p.misses_counts());
+
+    // The first count arrives after a relist of the same length, in which a is
+    // gone, b changed and d is new.
+    p.relist(folders(&[("b", 2), ("c", 1), ("d", 1)]), Display::default());
+    p.counts_loaded(&first, &[Some(10), Some(20), Some(30)]);
+    assert_eq!(p.counts, [None, Some(30), None]);
+
+    let second = p.listing.clone().unwrap();
+    p.counts_loaded(&second, &[Some(21), Some(30), Some(40)]);
+    assert_eq!(p.counts, [Some(21), Some(30), Some(40)]);
+    assert!(!p.misses_counts());
+    p.relist(folders(&[("d", 1), ("b", 3)]), Display::default());
+    assert_eq!(p.counts, [Some(40), None]);
 }
 
 #[test]

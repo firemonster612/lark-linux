@@ -81,7 +81,7 @@ fn round_trips_every_format() {
         )
         .unwrap();
 
-        let items = list(&dest).unwrap();
+        let items = list(&dest, &Progress::default()).unwrap();
         assert!(items
             .iter()
             .any(|i| i.path == "photos/trip/naïve café.txt" && i.size == 7));
@@ -224,7 +224,7 @@ fn refuses_oversized_zip_count_before_reading_members() {
     footer[92..96].copy_from_slice(&(directory as u32).to_le_bytes());
     file.write_all(&footer).unwrap();
 
-    let error = list(&path).unwrap_err();
+    let error = list(&path, &Progress::default()).unwrap_err();
     assert!(error.to_string().contains("too many entries"), "{error}");
 }
 
@@ -247,7 +247,7 @@ fn refuses_oversized_tar_pax_before_reading_its_payload() {
     header.set_size((1 << 20) + 1);
     header.set_cksum();
     let reader = header.as_bytes().as_slice().chain(io::repeat(b'x'));
-    let error = tarball::list(reader.take(1024)).unwrap_err();
+    let error = tarball::list(reader.take(1024), &Progress::default()).unwrap_err();
     assert!(error.to_string().contains("metadata size limit"), "{error}");
 }
 
@@ -320,7 +320,7 @@ fn bounded_tar_headers_keep_pax_path_and_size() {
         .unwrap();
     archive.finish().unwrap();
 
-    let items = list(&path).unwrap();
+    let items = list(&path, &Progress::default()).unwrap();
     assert_eq!(
         items
             .iter()
@@ -356,7 +356,7 @@ fn lists_tar_with_more_than_64_mib_of_pax_metadata() {
     }
     archive.finish().unwrap();
 
-    let items = list(&path).unwrap();
+    let items = list(&path, &Progress::default()).unwrap();
     assert_eq!(items.len(), 360);
     assert_eq!(items.last().unwrap().path, "359.txt");
 }
@@ -418,7 +418,7 @@ fn refuses_traversal_and_links() {
     for build in zips {
         let s = Scratch::new();
         let archive = zip_with(&s.0, build);
-        assert!(problem(&list(&archive).unwrap()).is_some());
+        assert!(problem(&list(&archive, &Progress::default()).unwrap()).is_some());
         assert_refused(&s.0, &archive);
     }
 
@@ -437,7 +437,7 @@ fn refuses_traversal_and_links() {
     for entries in tars {
         let s = Scratch::new();
         let archive = tar_with(&s.0, entries);
-        assert!(problem(&list(&archive).unwrap()).is_some());
+        assert!(problem(&list(&archive, &Progress::default()).unwrap()).is_some());
         assert_refused(&s.0, &archive);
     }
 }
@@ -488,12 +488,67 @@ fn cancel_removes_partial_output() {
 }
 
 #[test]
+fn a_plain_tar_lists_like_a_compressed_one_and_notices_a_missing_end() {
+    let s = Scratch::new();
+    let plain = s.0.join("mixed.tar");
+    let mut tar = tar::Builder::new(File::create(&plain).unwrap());
+    for (i, size) in [0, 1, 511, 512, 513, 9_000, 100_000]
+        .into_iter()
+        .enumerate()
+    {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(size);
+        // Every other name is too long for a header, so it has an entry of its own.
+        let name = format!("{}{i}.bin", "folder/".repeat(i % 2 * 20));
+        tar.append_data(&mut header, name, io::repeat(b'x').take(size))
+            .unwrap();
+    }
+    tar.finish().unwrap();
+    drop(tar);
+    let data = fs::read(&plain).unwrap();
+    let compressed = s.0.join("mixed.tar.gz");
+    fs::write(&compressed, encode(Codec::Gzip, &data)).unwrap();
+    let items = list(&plain, &Progress::default()).unwrap();
+    assert_eq!(items, list(&compressed, &Progress::default()).unwrap());
+    let sizes: Vec<_> = items.iter().map(|i| i.size).collect();
+    assert_eq!(sizes, [0, 1, 511, 512, 513, 9_000, 100_000]);
+
+    // Cut inside the last file, then right after its header.
+    for cut in [50_000, 101_000 + 1024] {
+        fs::write(&plain, &data[..data.len() - cut]).unwrap();
+        let error = list(&plain, &Progress::default()).unwrap_err();
+        assert!(error.to_string().contains("damaged"), "{error}");
+    }
+}
+
+#[test]
+fn cancel_stops_listing_every_format() {
+    let s = Scratch::new();
+    let source = sample(&s.0);
+    let cancelled = Progress::default();
+    cancelled.cancel();
+    for format in Format::ALL {
+        let archive = s.0.join(format!("out.{}", format.extension()));
+        compress(
+            std::slice::from_ref(&source),
+            &archive,
+            format,
+            &Progress::default(),
+        )
+        .unwrap();
+        let result = list(&archive, &cancelled);
+        assert!(matches!(result, Err(Error::Cancelled)), "{format:?}");
+    }
+}
+
+#[test]
 fn damaged_archives_explain_themselves() {
     let s = Scratch::new();
     for name in ["bad.zip", "bad.tar.gz"] {
         let path = s.0.join(name);
         fs::write(&path, b"not an archive at all").unwrap();
-        let message = list(&path).unwrap_err().to_string();
+        let message = list(&path, &Progress::default()).unwrap_err().to_string();
         assert!(message.contains("damaged"), "{name}: {message}");
     }
 }
@@ -778,7 +833,10 @@ fn lists_and_extracts_compressed_tar_and_decompresses_single_files() {
             let path = scratch.0.join(format!("{suffix}.{suffix}"));
             fs::write(&path, &compressed).unwrap();
             assert!(extractable(&path));
-            assert_eq!(list(&path).unwrap()[0].path, "nested/file.txt");
+            assert_eq!(
+                list(&path, &Progress::default()).unwrap()[0].path,
+                "nested/file.txt"
+            );
             let result = extract(&path, &Progress::default()).unwrap().to;
             assert_eq!(result, scratch.0.join(suffix));
             assert_eq!(fs::read(result.join("nested/file.txt")).unwrap(), b"pwned");

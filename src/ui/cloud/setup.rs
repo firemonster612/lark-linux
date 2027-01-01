@@ -35,13 +35,16 @@ impl Browser {
     /// Closes the dialog and stops a sign-in in progress. Nothing is deleted:
     /// an account left half set up shows in the list with Remove.
     pub(super) fn close_cloud_dialog(&mut self, cx: &mut Context<Self>) {
-        if let Some(dialog) = &mut self.cloud.dialog {
-            if let Page::Working { job, .. } = &dialog.page {
-                job.cancel();
-            }
-            dialog.modal.close();
+        let Some(dialog) = &mut self.cloud.dialog else {
+            return;
+        };
+        if let Page::Working { job, .. } = &dialog.page {
+            job.cancel();
         }
-        self.load_cloud(cx);
+        dialog.modal.close();
+        if dialog.page.setup_name().is_some() {
+            self.load_cloud(cx);
+        }
         cx.notify();
     }
 
@@ -115,7 +118,7 @@ impl Browser {
 
     pub(super) fn set_cloud_page(&mut self, page: Page) {
         if let Some(dialog) = &mut self.cloud.dialog {
-            dialog.page = page;
+            dialog.turn_to(page);
         }
     }
 
@@ -167,11 +170,11 @@ impl Browser {
                         this.load_cloud_then_open(name, cx);
                     }
                     Ok(Step::Ask(question)) => {
-                        dialog.page = Page::Ask(dialog::Ask::new(name, provider, question));
+                        dialog.turn_to(Page::Ask(dialog::Ask::new(name, provider, question)));
                     }
                     // The page before keeps its input, so the step can be retried.
                     Err(e) => {
-                        dialog.page = back.with_error(e);
+                        dialog.turn_to(back.with_error(e));
                         this.load_cloud(cx);
                     }
                 }

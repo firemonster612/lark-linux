@@ -2,20 +2,22 @@
 //! extracted until Extract; entries Lark would refuse are named up front.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui::{
     div, img, prelude::*, px, uniform_list, Context, FontWeight, KeyDownEvent, Pixels,
     ScrollStrategy, UniformListScrollHandle, Window,
 };
-use lark::archive::{self, Item, Kind};
+use lark::archive::{self, Item, Kind, Progress};
 
-use super::{file_name, Browser, Parts, Stage};
+use super::{Browser, Stage};
 use crate::assets;
 use crate::browse::format;
 use crate::browse::kind::file_type;
 use crate::ui::theme;
 use crate::ui::widgets::controls as ui;
-use crate::ui::widgets::{body_text, fit_name, line_icon, text_width, Mark};
+use crate::ui::widgets::dialog::{self, Sheet};
+use crate::ui::widgets::{body_text, fit_name, text_width, tip, Mark};
 
 const ROW_H: f32 = 30.;
 const ROW_MX: f32 = 4.;
@@ -25,6 +27,8 @@ const ROW_ART: f32 = 18.;
 
 pub(super) struct Contents {
     pub(super) archive: PathBuf,
+    /// Stops the listing when the dialog closes.
+    pub(super) reading: Arc<Progress>,
     listing: Listing,
     /// The folder shown, "" for the top.
     folder: String,
@@ -45,10 +49,17 @@ enum Listing {
     },
 }
 
+impl Drop for Contents {
+    fn drop(&mut self) {
+        self.reading.cancel();
+    }
+}
+
 impl Contents {
     pub(super) fn new(archive: PathBuf) -> Self {
         Contents {
             archive,
+            reading: Arc::default(),
             listing: Listing::Loading,
             folder: String::new(),
             rows: Vec::new(),
@@ -100,6 +111,13 @@ impl Contents {
         }
     }
 
+    /// Opens the highlighted folder.
+    pub(super) fn open_lead(&mut self) {
+        if let Some(lead) = self.lead {
+            self.open(lead);
+        }
+    }
+
     fn step(&mut self, by: isize) {
         let last = self.rows.len().saturating_sub(1) as isize;
         if !self.rows.is_empty() {
@@ -128,14 +146,15 @@ impl Browser {
         }
     }
 
+    /// Keys that browse the archive. Returns whether `event` was one.
     pub(super) fn contents_key(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(c) = self.contents() else {
-            return;
+            return false;
         };
         let key = &event.keystroke;
         match key.key.as_str() {
@@ -146,60 +165,52 @@ impl Browser {
             "end" => c.step(isize::MAX / 2),
             "pageup" => c.step(-10),
             "pagedown" => c.step(10),
-            "enter" | "right" => {
-                if let Some(lead) = c.lead {
-                    c.open(lead);
-                }
-            }
+            "right" => c.open_lead(),
             "backspace" | "left" => c.up(),
-            "escape" => return self.close_archive(cx),
-            "e" if key.modifiers.control && c.can_extract() => {
-                return self.extract_archive(window, cx)
-            }
-            _ => return,
+            "e" if key.modifiers.control && c.can_extract() => self.extract_archive(window, cx),
+            _ => return false,
         }
         cx.notify();
+        true
     }
 
-    pub(super) fn contents_parts(
+    pub(super) fn contents_sheet(
         &self,
         c: &Contents,
         viewport_h: Pixels,
         cx: &mut Context<Self>,
-    ) -> Parts {
+    ) -> Sheet {
         let t = &self.theme;
         let list_h = (f32::from(viewport_h) - 260.).clamp(120., 380.);
-        let mut crumbs = vec![file_name(&c.archive)];
+        let mut crumbs = vec![format::file_name(&c.archive)];
         crumbs.extend(
             c.folder
                 .split('/')
                 .filter(|p| !p.is_empty())
                 .map(String::from),
         );
+        let nested = !c.folder.is_empty();
         let path_bar = div()
             .flex()
+            .flex_none()
             .items_center()
-            .gap(px(6.))
-            .pb(px(8.))
+            .gap(px(4.))
+            .ml(px(-8.))
             .text_size(px(13.))
             .text_color(t.fg2)
             .child(
-                div()
-                    .id("archive-up")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(26.))
-                    .rounded(px(5.))
-                    .when(c.folder.is_empty(), |d| d.opacity(0.38))
-                    .when(!c.folder.is_empty(), |d| d.hover(|d| d.bg(t.hover)))
-                    .child(line_icon("up", 18., t.fg2))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(c) = this.contents() {
-                            c.up();
-                            cx.notify();
-                        }
-                    })),
+                ui::glyph_button("archive-up", "up", nested, t)
+                    .why("This is the top of the archive", t)
+                    .when(nested, |d| {
+                        d.tooltip(tip("Parent folder", t)).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if let Some(c) = this.contents() {
+                                    c.up();
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                    }),
             )
             .child(div().min_w_0().truncate().child(body_text(
                 "archive-path",
@@ -228,14 +239,7 @@ impl Browser {
                 crate::ui::scroll::list(rows, Some(&c.scroll), t.fg).into_any_element()
             }
         };
-        let list = div()
-            .flex_none()
-            .w_full()
-            .h(px(list_h))
-            .rounded(px(6.))
-            .bg(t.paper_low)
-            .overflow_hidden()
-            .child(body);
+        let list = ui::well(list_h, t).child(body);
 
         let (status, status_error) = match (&c.error, &c.listing) {
             (Some(error), _) => (error.clone(), true),
@@ -254,24 +258,21 @@ impl Browser {
             (None, _) => (String::new(), false),
         };
         let can_extract = c.can_extract();
-        Parts {
-            title: file_name(&c.archive),
-            body: vec![path_bar.into_any_element(), list.into_any_element()],
-            status: status.into(),
-            status_error,
-            buttons: vec![
-                ui::button("archive-close", "Close", false, true, t)
-                    .on_click(cx.listener(|this, _, _, cx| this.close_archive(cx)))
-                    .into_any_element(),
-                ui::button("archive-extract", "Extract", true, can_extract, t)
-                    .when(can_extract, |d| {
-                        d.on_click(
-                            cx.listener(|this, _, window, cx| this.extract_archive(window, cx)),
-                        )
-                    })
-                    .into_any_element(),
-            ],
+        let mut sheet = Sheet::new(dialog::title(format::file_name(&c.archive), t))
+            .row(path_bar)
+            .row(list);
+        if !status.is_empty() {
+            sheet = sheet.status(status, status_error, t);
         }
+        sheet.buttons([
+            ui::button("archive-close", "Close", false, true, t)
+                .on_click(cx.listener(|this, _, _, cx| this.close_archive(cx))),
+            ui::button("archive-extract", "Extract", true, can_extract, t)
+                .why("This archive can't be extracted", t)
+                .when(can_extract, |d| {
+                    d.on_click(cx.listener(|this, _, window, cx| this.extract_archive(window, cx)))
+                }),
+        ])
     }
 
     /// One entry: its icon, name and size. Click selects; double-click opens
@@ -293,6 +294,11 @@ impl Browser {
         let art = match item.kind {
             Kind::Folder => assets::folder_art(None, art_px),
             _ => assets::file_art(&file_type(item.name()), art_px),
+        };
+        let pencil = if mark == Mark::Selected {
+            t.selected_fg2()
+        } else {
+            t.fg2
         };
         let unsafe_entry = item.escapes || matches!(item.kind, Kind::Link | Kind::Other);
         let detail = match item.kind {
@@ -327,7 +333,7 @@ impl Browser {
                 .h(px(ROW_H))
                 .mx(px(ROW_MX))
                 .px(px(ROW_PX))
-                .rounded(px(6.))
+                .rounded(px(5.))
                 .text_size(px(13.5))
                 .text_color(t.fg)
                 .font_weight(mark.weight())
@@ -342,7 +348,7 @@ impl Browser {
                         .flex_none()
                         .text_size(px(12.))
                         .font_weight(gpui::FontWeight::NORMAL)
-                        .text_color(if unsafe_entry { t.error } else { t.fg2 })
+                        .text_color(if unsafe_entry { t.error } else { pencil })
                         .child(detail),
                 )
                 .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {

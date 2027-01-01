@@ -328,9 +328,11 @@ fn exchange_checked(
     }
     let (installed, mut displaced) = temp.into_parts();
     if !displaced_matches(&displaced, expected.root, attributes).unwrap_or(false) {
-        if fs::symlink_metadata(path).is_ok_and(|meta| same_after_rename(before, &meta))
+        if fs::symlink_metadata(path)
+            .is_ok_and(|meta| before.same_after_rename(TreeStamp::of(&meta)))
             && exchange(&displaced, path).is_ok()
-            && fs::symlink_metadata(&displaced).is_ok_and(|meta| same_after_rename(before, &meta))
+            && fs::symlink_metadata(&displaced)
+                .is_ok_and(|meta| before.same_after_rename(TreeStamp::of(&meta)))
         {
             return Ok(None);
         }
@@ -346,7 +348,8 @@ fn exchange_checked(
         return Err(io::Error::other(message));
     }
     let print = installed.metadata().ok().and_then(|meta| {
-        same_after_rename(before, &meta)
+        before
+            .same_after_rename(TreeStamp::of(&meta))
             .then(|| fingerprint(path, &meta))
             .flatten()
     });
@@ -370,17 +373,9 @@ fn displaced_matches(
     let metadata = file.metadata()?;
     // Exchange can overwrite ctime. Check the xattrs against the snapshot and
     // include the new ctime when checking for changes during that read.
-    Ok(same_after_rename(expected, &metadata)
+    Ok(expected.same_after_rename(TreeStamp::of(&metadata))
         && read_attributes(&file)? == attributes
         && TreeStamp::of(&metadata) == TreeStamp::of(&fs::symlink_metadata(path)?))
-}
-
-fn same_after_rename(before: TreeStamp, meta: &Metadata) -> bool {
-    before
-        == TreeStamp {
-            ctime: before.ctime,
-            ..TreeStamp::of(meta)
-        }
 }
 
 #[cfg(test)]

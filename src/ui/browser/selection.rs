@@ -5,6 +5,8 @@ use std::process::{Command, Stdio};
 
 use gpui::{prelude::*, ClickEvent, Context, Div, MouseButton, MouseDownEvent, Stateful, Window};
 
+use crate::browse::format;
+use crate::browse::listing::missing_target;
 use crate::browse::pane::Pick;
 use crate::browse::view::View;
 
@@ -12,7 +14,7 @@ use super::{Browser, PendingScroll};
 
 impl Browser {
     pub(in crate::ui) fn selection_changed(&mut self, cx: &mut Context<Self>) {
-        self.pending_scroll = Some(PendingScroll::Lead);
+        self.pending_scroll = Some(PendingScroll::Nearest);
         if self.view() == View::Columns {
             self.scroll_columns_to_end = true;
             self.sync_columns(cx);
@@ -185,7 +187,7 @@ impl Browser {
         }
         let archive = self
             .single_lead()
-            .is_some_and(|e| super::archive::supported(&e.path));
+            .is_some_and(|e| !e.broken && super::archive::supported(&e.path));
         if archive && !self.in_trash() {
             self.browse_archive(window, cx);
             return;
@@ -208,28 +210,32 @@ impl Browser {
         let files = self.cloud_files(files);
 
         cx.spawn(async move |this, cx| {
-            let failed: Vec<PathBuf> = cx
+            let (failed, missing) = cx
                 .background_executor()
                 .spawn(async move {
                     let failed = |(p, document): &(PathBuf, _)| {
-                        let opened = super::cloud::open_file(p, document, xdg_open);
+                        let opened = missing_target(p).is_none()
+                            && super::cloud::open_file(p, document, xdg_open);
                         if opened {
                             // Opening worked even if Recent can't record it.
                             let _ = crate::browse::recent::note_open(p);
                         }
                         !opened
                     };
-                    files.into_iter().filter(failed).map(|(p, _)| p).collect()
+                    let failed: Vec<PathBuf> =
+                        files.into_iter().filter(failed).map(|(p, _)| p).collect();
+                    let missing = failed.first().and_then(|p| missing_target(p));
+                    (failed, missing)
                 })
                 .await;
             let Some(first) = failed.first() else { return };
-            let name = first.file_name().map_or_else(
-                || first.display().to_string(),
-                |n| n.to_string_lossy().into_owned(),
-            );
-            let text = match failed.len() {
-                1 => format!("No app could open {name}"),
-                n => format!("No app could open {name} and {} more", n - 1),
+            let name = format::file_name(first);
+            let text = match (missing, failed.len()) {
+                (Some(target), _) => {
+                    format!("{name} links to {}, which is missing", target.display())
+                }
+                (None, 1) => format!("No app could open {name}"),
+                (None, n) => format!("No app could open {name} and {} more", n - 1),
             };
             this.update(cx, |this, cx| this.show_notice(text, true, cx))
                 .ok();
@@ -247,4 +253,32 @@ fn xdg_open(path: &Path) -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ui::test_window;
+
+    #[test]
+    fn opening_a_broken_link_names_what_is_missing_and_alt_enter_opens_properties() {
+        if !test_window::alone("ui::browser::selection::tests::opening_a_broken_link_names_what_is_missing_and_alt_enter_opens_properties") {
+            return;
+        }
+        let dir = test_window::folder(&[]);
+        // An archive's name, which would open the archive dialog.
+        std::os::unix::fs::symlink("../gone/trip.zip", dir.join("trip.zip")).unwrap();
+        let mut app = gpui::TestAppContext::single();
+        let (browser, window) = test_window::open(&mut app, dir);
+        window.simulate_keystrokes("down enter");
+        browser.read_with(window, |browser, _| {
+            let notice = browser.notice.as_ref().map(|notice| notice.text());
+            assert_eq!(
+                notice,
+                Some("trip.zip links to ../gone/trip.zip, which is missing")
+            );
+            assert!(browser.properties.is_none());
+        });
+        window.simulate_keystrokes("alt-enter");
+        browser.read_with(window, |browser, _| assert!(browser.properties.is_some()));
+    }
 }

@@ -20,16 +20,16 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    fill, point, prelude::*, px, size, Along, AnyElement, App, Axis, Bounds, DispatchPhase, Div,
-    ElementId, Global, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IsZero,
-    LayoutId, LinuxScrollSettings, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, ScrollHandle, ScrollWheelEvent, Stateful, UniformList, UniformListScrollHandle,
-    Window,
+    fill, linear_color_stop, linear_gradient, point, prelude::*, px, size, Along, AnyElement, App,
+    Axis, Bounds, DispatchPhase, Div, ElementId, Global, GlobalElementId, Hitbox, HitboxBehavior,
+    Hsla, InspectorElementId, IsZero, LayoutId, LinuxScrollSettings, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, ScrollWheelEvent, Stateful,
+    UniformList, UniformListScrollHandle, Window,
 };
 
 use crate::browse::settings::Scrolling;
 
-use super::motion;
+use super::{frame, motion};
 
 mod kinetic;
 use kinetic::Kinetic;
@@ -86,6 +86,8 @@ const THIN: f32 = 4.;
 const WIDE: f32 = 8.;
 const INSET: f32 = 2.;
 const MIN_THUMB: f32 = 24.;
+/// How far in from an edge `Edge::Fade` reaches.
+pub(super) const FADE: f32 = 24.;
 
 thread_local! {
     /// Set while one wheel event bubbles once a vertical view has taken it,
@@ -123,12 +125,22 @@ pub fn list(view: UniformList, handle: Option<&UniformListScrollHandle>, color: 
     Scroll::new(id, view, &[Axis::Vertical, Axis::Horizontal], color)
 }
 
+/// How a view on the glass marks an edge that hides content.
+#[derive(Clone, Copy)]
+pub(super) enum Edge {
+    /// Fades into the opaque glass at the view's start and at its end.
+    Fade(Hsla, Hsla),
+    /// A hairline, where the desktop shows through and no fade can match it.
+    Rule(Hsla),
+}
+
 pub struct Scroll {
     id: ElementId,
     view: Option<View>,
     axes: &'static [Axis],
     color: Hsla,
     bars: bool,
+    edge: Option<Edge>,
 }
 
 enum View {
@@ -144,6 +156,7 @@ impl Scroll {
             axes,
             color,
             bars: true,
+            edge: None,
         }
     }
 
@@ -152,6 +165,65 @@ impl Scroll {
         Self {
             bars: false,
             ..self
+        }
+    }
+
+    /// Marks each edge that hides content.
+    pub(super) fn marking(self, edge: Edge) -> Self {
+        Self {
+            edge: Some(edge),
+            ..self
+        }
+    }
+
+    fn paint_edges(&self, bounds: Bounds<Pixels>, handle: &ScrollHandle, window: &mut Window) {
+        let Some(edge) = self.edge else {
+            return;
+        };
+        let axis = self.axes[0];
+        let (from, length) = (
+            f32::from(bounds.origin.along(axis)),
+            bounds.size.along(axis),
+        );
+        let across = axis.invert();
+        let (side, breadth) = (
+            f32::from(bounds.origin.along(across)),
+            f32::from(bounds.size.along(across)),
+        );
+        let scrolled = -f32::from(handle.offset().along(axis));
+        let left = f32::from(handle.max_offset().along(axis)) - scrolled;
+        let (hides_start, hides_end) = (scrolled > 0.5, left > 0.5);
+        let end = from + f32::from(length);
+        match edge {
+            Edge::Fade(first, last) => {
+                let (start_angle, end_angle) = match axis {
+                    Axis::Vertical => (180., 0.),
+                    Axis::Horizontal => (90., 270.),
+                };
+                for (hides, at, angle, color) in [
+                    (hides_start, from, start_angle, first),
+                    (hides_end, end - FADE, end_angle, last),
+                ] {
+                    if hides {
+                        let gradient = linear_gradient(
+                            angle,
+                            linear_color_stop(color, 0.),
+                            linear_color_stop(color.opacity(0.), 1.),
+                        );
+                        let band = rect(axis, (at, FADE), (side, breadth));
+                        let corners = frame::corners(band, window);
+                        window.paint_quad(fill(band, gradient).corner_radii(corners));
+                    }
+                }
+            }
+            Edge::Rule(color) => {
+                let across = (side + frame::RADIUS, breadth - 2. * frame::RADIUS);
+                for (hides, at) in [(hides_start, from), (hides_end, end - 1.)] {
+                    if hides {
+                        window.paint_quad(fill(rect(axis, (at, 1.), across), color));
+                    }
+                }
+            }
         }
     }
 }
@@ -363,6 +435,7 @@ impl Element for Scroll {
             .find(|bar| bar.hitbox.is_hovered(window))
             .map(|bar| bar.axis);
         window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+            self.paint_edges(bounds, &frame.handle, window);
             for bar in &painted.bars {
                 let hot = shared.hot == Some(bar.axis) || dragging == Some(bar.axis);
                 let width = if hot { WIDE } else { THIN };

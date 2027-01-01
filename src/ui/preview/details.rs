@@ -74,7 +74,8 @@ pub(super) fn load(target: &Target) -> Details {
         };
     };
     let media = !target.is_dir && lark::media::can_thumbnail(path);
-    let body = if target.is_dir {
+    let shown = if media { target.picture } else { target.text };
+    let body = if target.is_dir || !shown {
         Body::Icon
     } else if media {
         lark::media::thumbnail(path, PREVIEW_PX)
@@ -103,8 +104,10 @@ pub(super) fn load(target: &Target) -> Details {
 /// note when there is more.
 fn peek(path: &Path, len: u64) -> Body {
     let mut bytes = Vec::new();
-    let read = fs::File::open(path).and_then(|f| f.take(HEX_BYTES).read_to_end(&mut bytes));
-    if read.is_err() {
+    let read = lark::media::open_regular(path)
+        .ok()
+        .and_then(|f| f.take(HEX_BYTES).read_to_end(&mut bytes).ok());
+    if read.is_none() {
         return Body::Failed("Can't read this item");
     }
     let mut lines = hex_lines(&bytes);
@@ -183,6 +186,8 @@ mod tests {
             is_dir: false,
             pane: 0,
             generation: 0,
+            picture: true,
+            text: true,
         };
 
         let Body::Text(lines) = load(&target(&text)).body else {
@@ -193,6 +198,12 @@ mod tests {
             load(&target(&link)).body,
             Body::Failed("Link target is missing")
         ));
+        // A viewer shows the contents, so nothing reads them here.
+        let hosted = Target {
+            text: false,
+            ..target(&text)
+        };
+        assert!(matches!(load(&hosted).body, Body::Icon));
         fs::remove_dir_all(&dir).unwrap();
     }
 

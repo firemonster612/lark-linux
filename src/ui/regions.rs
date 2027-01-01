@@ -1,7 +1,7 @@
 //! Keyboard travel between the window's visible regions.
 use std::collections::HashMap;
 
-use gpui::{actions, prelude::*, App, Context, Div, FocusHandle, Stateful, Window};
+use gpui::{actions, prelude::*, App, Context, Div, FocusHandle, KeyUpEvent, Stateful, Window};
 
 use super::browser::Browser;
 use super::panes::{PaneId, Tab};
@@ -24,6 +24,8 @@ pub(super) struct Regions {
     inspector: FocusHandle,
     sidebar_visible: bool,
     panes: HashMap<PaneId, PaneRegions>,
+    /// Enter did its work going down, so nothing may click when it comes up.
+    enter_done: bool,
 }
 
 impl Regions {
@@ -35,7 +37,14 @@ impl Regions {
             inspector: cx.focus_handle(),
             sidebar_visible: true,
             panes: HashMap::new(),
+            enter_done: false,
         }
+    }
+
+    /// Keeps the held Enter from clicking what has the keyboard when it
+    /// comes up. A dialog that closes on Enter calls this.
+    pub(super) fn skip_enter_release(&mut self) {
+        self.enter_done = true;
     }
 
     pub(super) fn sync(&mut self, tab: &Tab, sidebar_visible: bool, cx: &App) {
@@ -84,6 +93,11 @@ impl Browser {
         .on_action(
             cx.listener(|this, _: &PreviousControl, window, cx| this.tab_control(true, window, cx)),
         )
+        .capture_key_up(cx.listener(|this, e: &KeyUpEvent, _, cx| {
+            if e.keystroke.key == "enter" && std::mem::take(&mut this.regions.enter_done) {
+                cx.stop_propagation();
+            }
+        }))
     }
 
     fn tab_control(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {

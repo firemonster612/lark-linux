@@ -1,14 +1,18 @@
 //! Client-side decorations. The compositor performs the actual move and resize.
 use gpui::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, CursorStyle, Div, MouseButton, Pixels,
-    ResizeEdge, Window,
+    div, linear_color_stop, linear_gradient, prelude::*, px, Bounds, Corners, CursorStyle, Div,
+    MouseButton, Pixels, ResizeEdge, Window,
 };
 
 use super::{
-    theme::{Theme, FONT},
+    scroll::Edge,
+    theme::{Theme, FONT, TAB_BAR_H},
     widgets::icon_button::{icon_button, BUTTON},
-    widgets::tip,
+    widgets::tip_below,
 };
+
+/// The radius of a floating window's corners.
+pub(super) const RADIUS: f32 = 12.;
 
 /// The glass a whole window is drawn on.
 pub(super) fn glass(window: &Window, t: &Theme, blurred: bool) -> Div {
@@ -17,7 +21,7 @@ pub(super) fn glass(window: &Window, t: &Theme, blurred: bool) -> Div {
         .size_full()
         .relative()
         .overflow_hidden()
-        .when(floats(window), |d| d.rounded(px(12.)))
+        .when(floats(window), |d| d.rounded(px(RADIUS)))
         .bg(linear_gradient(
             170.,
             linear_color_stop(top, 0.),
@@ -26,6 +30,34 @@ pub(super) fn glass(window: &Window, t: &Theme, blurred: bool) -> Div {
         .font_family(FONT)
         .text_size(px(14.))
         .text_color(t.fg)
+}
+
+/// How a view on that glass marks an edge that hides content.
+pub(super) fn edge(t: &Theme, blurred: bool) -> Edge {
+    if blurred {
+        Edge::Rule(t.line)
+    } else {
+        let (top, bottom) = t.glass(false);
+        Edge::Fade(top, bottom)
+    }
+}
+
+/// The window's own rounding at the corners of it that `bounds` reaches. GPUI
+/// clips a window's contents to a rectangle.
+pub(super) fn corners(bounds: Bounds<Pixels>, window: &Window) -> Corners<Pixels> {
+    if !floats(window) {
+        return Corners::default();
+    }
+    let size = window.viewport_size();
+    let (left, right) = (bounds.left() <= px(0.), bounds.right() >= size.width);
+    let (top, bottom) = (bounds.top() <= px(0.), bounds.bottom() >= size.height);
+    let radius = |reached| if reached { px(RADIUS) } else { px(0.) };
+    Corners {
+        top_left: radius(top && left),
+        top_right: radius(top && right),
+        bottom_left: radius(bottom && left),
+        bottom_right: radius(bottom && right),
+    }
 }
 
 /// Whether the window has free edges, which round its corners and resize it.
@@ -71,7 +103,7 @@ pub(super) fn controls(window: &Window, theme: &Theme) -> Div {
         ("maximize", "Maximize")
     };
     let button = |name: &'static str, label: &'static str| {
-        icon_button(name, name, true, theme).tooltip(tip(label, theme))
+        icon_button(name, name, true, theme).tooltip(tip_below(label, TAB_BAR_H, theme))
     };
     div()
         .flex()

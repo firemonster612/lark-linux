@@ -8,16 +8,17 @@ mod inspector;
 mod model;
 pub(super) mod photo;
 mod player;
+mod retired;
+mod viewer_bar;
 mod window;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
     div, img, prelude::*, px, AnyElement, AnyView, App, Context, Entity, FocusHandle, FontWeight,
-    ObjectFit, RetainAllImageCache, SharedString, Window,
+    ObjectFit, RetainAllImageCache, SharedString, Task, Window,
 };
 
 use crate::browse::format;
@@ -27,18 +28,22 @@ use crate::browse::places;
 use crate::browse::view::ListingOptions;
 
 use super::browser::{Browser, PendingScroll};
-use super::motion::{Presence, Rect, Spring};
+use super::motion::{Presence, Rect, QUICK};
 use super::panes::{positioned, PaneId};
-use super::widgets::body_text;
+use super::widgets::{body_text, icon_button::BUTTON};
 use super::{
     chrome, surface, theme, Dismiss, MoveDown, MoveLeft, MoveRight, MoveUp, Open, PageDown, PageUp,
     TogglePreview,
 };
 use details::{load, mode_string, Body, Details};
+use retired::after_last_frame;
+use viewer_bar::{BAR_H, FRAME_R};
 
 /// Wait this long before loading, so holding an arrow key doesn't start a
 /// helper for every file passed.
-const SETTLE: Duration = Duration::from_millis(60);
+pub(super) const SETTLE: Duration = Duration::from_millis(60);
+/// Steps closer together than this come from a held key.
+const HURRY: Duration = Duration::from_millis(200);
 const MONO: &str = "Noto Sans Mono";
 
 pub(super) struct Preview {
@@ -61,8 +66,18 @@ pub(super) struct Preview {
     window_focus: FocusHandle,
     /// The viewer in it, once clicked.
     focus: FocusHandle,
-    caption: Option<Spring>,
+    /// The viewer taking the thumbnail's place.
     arrival: Presence,
+    /// A file coming on screen.
+    entrance: Presence,
+    /// The side it comes from: -1 after Previous, 1 after Next, 0 otherwise.
+    side: f32,
+    /// `side` for a step that hasn't reached the screen.
+    stepped: f32,
+    /// When a file last came on screen.
+    entered: Option<Instant>,
+    /// The window's longer side in device pixels.
+    screen_px: u32,
 }
 
 impl Preview {
@@ -80,8 +95,12 @@ impl Preview {
             cache: RetainAllImageCache::new(cx),
             window_focus: cx.focus_handle(),
             focus: cx.focus_handle(),
-            caption: None,
             arrival: Presence::hidden(),
+            entrance: Presence::shown(),
+            side: 0.,
+            stepped: 0.,
+            entered: None,
+            screen_px: 0,
         }
     }
 
@@ -92,18 +111,20 @@ impl Preview {
         self.folder = None;
         self.shown = None;
         self.viewer = None;
-        self.caption = None;
         self.arrival = Presence::hidden();
     }
 
-    /// Update the mounted viewer in place, preserving marks and playback.
+    /// Update the mounted viewer in place, preserving marks and playback. Only
+    /// the preview window may call this: a window that reads a viewer redraws
+    /// with every frame of its video.
     fn apply_theme(&self, theme: &theme::Theme, cx: &mut App) {
         macro_rules! update {
-            ($ty:ty) => {
+            ($ty:ty $(, $redraw:ident)?) => {
                 if let Some(view) = self.view::<$ty>() {
                     if view.read(cx).theme != *theme {
                         view.update(cx, |viewer, cx| {
                             viewer.theme = theme.clone();
+                            $(viewer.$redraw(cx);)?
                             cx.notify();
                         });
                     }
@@ -113,11 +134,27 @@ impl Preview {
         let Some(slot) = &self.viewer else { return };
         match slot.key.viewer {
             Viewer::Photo => update!(photo::Photo),
-            Viewer::Model => update!(model::Model),
+            Viewer::Model => update!(model::Model, request),
             Viewer::Player => update!(player::Player),
             Viewer::Document => update!(document::Document),
             Viewer::Collection(_) => update!(collection::Collection),
         }
+    }
+
+    /// Brings a new file on screen. Files that follow each other as fast as a
+    /// held key sends them just change, so none is seen half faded.
+    fn enter(&mut self) {
+        self.arrival = Presence::hidden();
+        self.side = std::mem::take(&mut self.stepped);
+        let now = Instant::now();
+        let last = self.entered.replace(now);
+        self.entrance = if last.is_some_and(|last| now - last < HURRY) {
+            Presence::shown()
+        } else {
+            let mut entrance = Presence::hidden_with(QUICK);
+            entrance.show();
+            entrance
+        };
     }
 
     fn view<T: 'static>(&self) -> Option<Entity<T>> {
@@ -130,6 +167,7 @@ impl Preview {
 pub(super) struct Slot {
     key: ViewerKey,
     view: Option<AnyView>,
+    _load: Task<()>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -183,8 +221,9 @@ impl ViewerKey {
 
 struct Current {
     target: Target,
-    /// `None` while the worker runs.
+    /// `None` until the worker answers.
     details: Option<Details>,
+    _load: Task<()>,
 }
 
 /// Identifies one load. A reload bumps the generation, so details refresh.
@@ -196,6 +235,11 @@ struct Target {
     is_dir: bool,
     pane: PaneId,
     generation: u64,
+    /// Details or the window can show a picture of the file. A photo's viewer
+    /// shows the photo itself.
+    picture: bool,
+    /// The window can show the file's text or bytes.
+    text: bool,
 }
 
 /// What the preview or inspector describes: an entry, or the open folder.
@@ -372,6 +416,7 @@ impl Browser {
                 is_dir: true,
                 size: 0,
                 modified: None,
+                broken: false,
             },
             items: (self.pane.status == Status::Ready).then_some(self.pane.visible.len()),
         }
@@ -387,6 +432,7 @@ impl Browser {
     }
 
     fn target(&self, s: &Subject) -> Target {
+        let viewer = self.preview.viewer.as_ref().map(|slot| slot.key.viewer);
         Target {
             path: s.entry.path.clone(),
             modified: s.entry.modified,
@@ -394,6 +440,8 @@ impl Browser {
             is_dir: s.entry.is_dir,
             pane: self.pane_id,
             generation: self.pane.generation(),
+            picture: self.preview.inspector || viewer != Some(Viewer::Photo),
+            text: self.preview.placed && viewer.is_none(),
         }
     }
 
@@ -406,7 +454,7 @@ impl Browser {
 
     /// Keeps a viewer while its folder reloads or can't be read, or a filter
     /// matches nothing, never across navigation.
-    pub(super) fn sync_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn sync_preview(&mut self, cx: &mut Context<Self>) {
         if !self.previews_this_folder() {
             self.preview.shown = None;
         }
@@ -418,14 +466,13 @@ impl Browser {
                 }
                 if path != self.preview.shown.as_ref().map(|s| &s.entry.path) {
                     self.pending_scroll = Some(PendingScroll::Lead);
-                    self.preview.arrival = Presence::hidden();
+                    self.preview.enter();
                 }
                 self.preview.shown = Some(next);
                 self.preview.folder = Some((self.pane_id, self.pane.dir.clone()));
             }
         }
         self.sync_viewer(cx);
-        self.preview.apply_theme(&self.theme, cx);
         let subject = if self.preview.placed {
             self.preview.shown.clone()
         } else if self.preview.inspector {
@@ -437,47 +484,44 @@ impl Browser {
         if self.preview.current.as_ref().map(|c| &c.target) == target.as_ref() {
             return;
         }
-        for cache in [&self.preview.details_cache, &self.preview.cache] {
-            cache.update(cx, |cache, cx| cache.clear(window, cx));
+        let preview = &mut self.preview;
+        for cache in [&mut preview.details_cache, &mut preview.cache] {
+            let old = std::mem::replace(cache, RetainAllImageCache::new(cx));
+            after_last_frame(cx, |_| drop(old));
         }
         let Some(target) = target else {
             self.preview.current = None;
             return;
         };
-        self.preview.current = Some(Current {
-            target: target.clone(),
-            details: None,
-        });
-        let is_current = move |this: &Browser, target: &Target| {
-            this.preview
-                .current
-                .as_ref()
-                .is_some_and(|c| &c.target == target)
-        };
-        cx.spawn(async move |this, cx| {
+        let job = target.clone();
+        let load = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SETTLE).await;
-            if !this
-                .read_with(cx, |this, _| is_current(this, &target))
-                .unwrap_or(false)
-            {
-                return;
-            }
-            let job = target.clone();
             let details = cx
                 .background_executor()
                 .spawn(async move { load(&job) })
                 .await;
             this.update(cx, |this, cx| {
-                if is_current(this, &target) {
-                    if let Some(c) = this.preview.current.as_mut() {
-                        c.details = Some(details);
-                    }
-                    cx.notify();
+                if let Some(current) = &mut this.preview.current {
+                    current.details = Some(details);
                 }
+                cx.notify();
             })
             .ok();
-        })
-        .detach();
+        });
+        // Only what to show of the same file changed, so its details still hold.
+        let details = self.preview.current.take().and_then(|current| {
+            let old = Target {
+                picture: target.picture,
+                text: target.text,
+                ..current.target
+            };
+            current.details.filter(|_| old == target)
+        });
+        self.preview.current = Some(Current {
+            target,
+            details,
+            _load: load,
+        });
     }
 
     fn viewer_key(&self) -> Option<ViewerKey> {
@@ -502,12 +546,10 @@ impl Browser {
             self.preview.viewer = Some(slot);
             return self.apply_markup(cx);
         }
-        self.preview.viewer = Some(Slot {
-            key: key.clone(),
-            view: None,
-        });
-        cx.spawn(async move |this, cx| {
+        let job = key.clone();
+        let load = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SETTLE).await;
+            let key = job;
             let probe = key.clone();
             let fits = cx
                 .background_executor()
@@ -526,18 +568,16 @@ impl Browser {
                     return;
                 }
                 let theme = this.theme.clone();
-                let slot = this.preview.viewer.as_mut();
-                // A desk's marked photo can be back before this load ends.
-                let Some(slot) = slot.filter(|s| s.key == key && s.view.is_none()) else {
+                let Some(slot) = &mut this.preview.viewer else {
                     return;
                 };
-                let path = key.path.clone();
+                let path = key.path;
                 slot.view = Some(match key.viewer {
                     Viewer::Photo => {
                         let focus = this.preview.focus.clone();
-                        let photo = cx.new(|cx| photo::Photo::new(path, theme, focus, cx));
-                        cx.observe(&photo, |_, _, cx| cx.notify()).detach();
-                        photo.into()
+                        let px = this.preview.screen_px;
+                        cx.new(|cx| photo::Photo::new(path, theme, focus, px, cx))
+                            .into()
                     }
                     Viewer::Player => cx.new(|cx| player::Player::new(path, theme, cx)).into(),
                     Viewer::Model => cx.new(|cx| model::Model::new(path, theme, cx)).into(),
@@ -552,8 +592,12 @@ impl Browser {
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        });
+        self.preview.viewer = Some(Slot {
+            key,
+            view: None,
+            _load: load,
+        });
     }
 
     /// Ordinal within the selection, or the whole folder for one file.
@@ -580,6 +624,7 @@ impl Browser {
         if self.pane.visible.is_empty() {
             return;
         }
+        self.preview.stepped = delta.signum() as f32;
         if !extend && self.pane.selected.len() > 1 {
             let pane = &self.pane;
             let set: Vec<usize> = pane
@@ -608,7 +653,7 @@ fn step_index(order: &[usize], lead: Option<usize>, delta: isize) -> Option<usiz
     Some((at as isize + delta).rem_euclid(order.len() as isize) as usize)
 }
 
-/// Shared frame for the preview's picture and the details sample.
+/// The frame of the details sample.
 fn print(width: f32, height: f32, theme: &theme::Theme) -> gpui::Div {
     div()
         .w(px(width))
@@ -623,7 +668,8 @@ fn text_block(text: SharedString, t: &theme::Theme, w: f32, h: f32) -> impl Into
         .w(px(w))
         .h(px(h))
         .px(px(20.))
-        .py(px(14.))
+        .py(px(16.))
+        .rounded(px(FRAME_R))
         .bg(t.window_bg)
         .font_family(MONO)
         .text_size(px(12.))
@@ -656,6 +702,7 @@ mod tests {
                 is_dir: false,
                 size: 1,
                 modified: None,
+                broken: false,
             };
             assert!(ViewerKey::for_entry(&entry, true, ListingOptions::default()).is_some());
             assert!(ViewerKey::for_entry(&entry, false, ListingOptions::default()).is_none());
@@ -670,6 +717,7 @@ mod tests {
             is_dir,
             size,
             modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
+            broken: false,
         };
         let key = |name: &str, is_dir: bool, size: u64, secs: u64| {
             ViewerKey::for_entry(

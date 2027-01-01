@@ -55,7 +55,7 @@ impl Browser {
             return;
         }
         if self.in_trash() {
-            let text = "These items are already in the Trash. Use Put Back to restore them.";
+            let text = "These items are already in the Trash. Use Put back to restore them.";
             return self.show_notice(text.into(), false, cx);
         }
         let trash = trash_files();

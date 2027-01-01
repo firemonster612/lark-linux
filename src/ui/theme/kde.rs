@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use gpui::{Hsla, Rgba};
 
 use super::Theme;
+use crate::browse::places::data_dirs;
 
+#[derive(Clone)]
 pub struct KdeScheme {
     /// The file name without `.colors`, as saved in settings.
     pub id: String,
@@ -18,7 +20,7 @@ pub struct KdeScheme {
     pub theme: Theme,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Installed {
     pub plasma: bool,
     pub accent: Option<u32>,
@@ -41,12 +43,6 @@ const MAX_FILE: u64 = 256 * 1024;
 /// Reads `kdeglobals` and the `color-schemes` folders, the user's first,
 /// then the system's from `XDG_DATA_DIRS`. Blocking.
 pub fn scan() -> Installed {
-    let system = std::env::var_os("XDG_DATA_DIRS")
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    let data_dirs = dirs::data_dir()
-        .into_iter()
-        .chain(std::env::split_paths(&system));
     let globals = dirs::config_dir()
         .and_then(|dir| read(&dir.join("kdeglobals")))
         .unwrap_or_default();
@@ -61,7 +57,7 @@ pub fn scan() -> Installed {
         accent,
         wheel_scroll_lines: parse_wheel_scroll_lines(&globals),
         globals: parse_scheme(&globals).map(|(_, theme)| theme),
-        schemes: read_schemes(data_dirs.map(|dir| dir.join("color-schemes"))),
+        schemes: read_schemes(data_dirs().into_iter().map(|dir| dir.join("color-schemes"))),
     }
 }
 
@@ -203,7 +199,7 @@ fn palette(color: impl Fn(&str, &str) -> Option<Rgba>) -> Option<Theme> {
     };
     let paper = if dark { mix(base, fg, 0.12) } else { bg };
     let fg2 = color("View", "ForegroundInactive").unwrap_or(mix(bg, fg, 0.6));
-    let fg2 = readable(fg2, paper, fg, if dark { 6. } else { 4.5 });
+    let fg2 = readable(fg2, &[paper], fg, if dark { 6. } else { 4.5 });
     let mut theme = Theme {
         dark,
         window_bg: paper.into(),
@@ -226,9 +222,15 @@ fn palette(color: impl Fn(&str, &str) -> Option<Rgba>) -> Option<Theme> {
         preview_body: window_bg.into(),
         popup_border: alpha(fg, 0.14),
         edge: gpui::transparent_black(),
-        error: color("View", "ForegroundNegative")
-            .unwrap_or(gpui::rgb(0xe5484d))
-            .into(),
+        error: readable(
+            color("View", "ForegroundNegative").unwrap_or(gpui::rgb(0xe5484d)),
+            &[paper],
+            fg,
+            4.5,
+        )
+        .into(),
+        glass_fg2: Hsla::default(),
+        focus: Hsla::default(),
     };
     if dark {
         // The same steps as Graphite: glass, then low and full paper.
@@ -242,14 +244,15 @@ fn palette(color: impl Fn(&str, &str) -> Option<Rgba>) -> Option<Theme> {
         theme.segment_on = mix(base, fg, 0.2).into();
         theme.preview_body = base.into();
     }
-    Some(theme)
+    Some(theme.derived())
 }
 
-/// `color` moved toward `toward` until it reaches `min` contrast on `bg`.
-fn readable(color: Rgba, bg: Rgba, toward: Rgba, min: f32) -> Rgba {
+/// `color` moved toward `toward` until it reaches `min` contrast on each of
+/// `grounds`.
+pub(in crate::ui) fn readable(color: Rgba, grounds: &[Rgba], toward: Rgba, min: f32) -> Rgba {
     (0..=20)
         .map(|step| mix(color, toward, step as f32 / 20.))
-        .find(|c| contrast(*c, bg) >= min)
+        .find(|c| grounds.iter().all(|bg| contrast(*c, *bg) >= min))
         .unwrap_or(toward)
 }
 
@@ -267,8 +270,19 @@ fn selection_text(bg: Rgba, preferred: Option<Rgba>) -> Rgba {
         })
 }
 
+/// A button's fill and label for `color`: white text when a slightly darker
+/// fill can carry it, otherwise near-black text on the color itself.
+pub(super) fn filled(color: Rgba) -> (Rgba, Rgba) {
+    let (white, black) = (gpui::rgb(0xffffff), gpui::rgb(0));
+    if contrast(white, color) >= 3. {
+        (readable(color, &[white], black, 4.5), white)
+    } else {
+        (color, gpui::rgb(0x17181a))
+    }
+}
+
 /// The WCAG contrast ratio of two opaque colors.
-fn contrast(a: Rgba, b: Rgba) -> f32 {
+pub(in crate::ui) fn contrast(a: Rgba, b: Rgba) -> f32 {
     let relative = |c: Rgba| {
         let linear = |v: f32| {
             if v <= 0.04045 {
@@ -299,6 +313,24 @@ fn alpha(c: Rgba, a: f32) -> Hsla {
 
 fn luminance(c: Rgba) -> f32 {
     0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+/// Breeze Dark and Light, and a light scheme with pale ink.
+#[cfg(test)]
+pub(super) fn samples() -> [Theme; 3] {
+    [
+        ("20,22,24", "32,35,38", "252,252,252", "161,169,177"),
+        ("255,255,255", "239,240,241", "35,38,41", "112,125,138"),
+        ("239,241,245", "230,233,239", "76,79,105", "108,111,133"),
+    ]
+    .map(|(view, window, ink, pencil)| {
+        let text = format!(
+            "[Colors:View]\nBackgroundNormal={view}\nForegroundNormal={ink}\n\
+             ForegroundInactive={pencil}\nForegroundNegative=218,68,83\n\
+             [Colors:Window]\nBackgroundNormal={window}\nForegroundNormal={ink}"
+        );
+        parse_scheme(&parse_ini(&text)).unwrap().1
+    })
 }
 
 #[cfg(test)]
@@ -405,7 +437,7 @@ Name[de]=Nacht
         let breeze = gpui::rgb(0x707d8a);
         let fg = gpui::rgb(0x232629);
         assert!(contrast(breeze, paper) < 4.5);
-        assert!(contrast(readable(breeze, paper, fg, 4.5), paper) >= 4.5);
+        assert!(contrast(readable(breeze, &[paper], fg, 4.5), paper) >= 4.5);
     }
 
     #[test]

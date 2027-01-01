@@ -43,7 +43,7 @@ fn main() -> ExitCode {
     let arg = arg.map(PathBuf::from);
     let named = arg.is_some();
     let (dir, pick, error) = start_location(arg);
-    lark::archive::detect_helpers();
+    std::thread::spawn(lark::archive::detect_helpers);
     lark::ops::with_rewrite_backups(|| ui::run(dir, pick, named && error.is_none(), error));
     ExitCode::SUCCESS
 }

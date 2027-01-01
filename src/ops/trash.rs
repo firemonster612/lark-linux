@@ -19,7 +19,8 @@ const MAX_ITEM_NAME: usize = 255 - ".trashinfo".len() - " (9999)".len();
 
 #[cfg(test)]
 fn trash_with_home(home: &Path, paths: &[PathBuf]) -> Batch {
-    each(paths, "Cannot trash", |p| trash_one(home, p))
+    let mounts = mount_points().unwrap();
+    each(paths, "Cannot trash", |p| trash_one(home, p, &mounts))
 }
 
 pub(super) fn trash_checked_with_home(
@@ -28,9 +29,10 @@ pub(super) fn trash_checked_with_home(
     sources: &MoveSources,
 ) -> Batch {
     let mut out = Batch::default();
+    let mounts = mount_points().unwrap_or_default();
     for path in paths {
         match fs::symlink_metadata(path) {
-            Ok(meta) if sources.matches(path, &meta) => match trash_one(home, path) {
+            Ok(meta) if sources.matches(path, &meta) => match trash_one(home, path, &mounts) {
                 Ok(to) => out.done.push((path.clone(), to)),
                 Err(e) => out.fail(path, fail("Cannot trash", path, e)),
             },
@@ -79,21 +81,19 @@ fn each(
 
 /// The home trash, `$XDG_DATA_HOME/Trash`. Browse its `files` folder.
 pub fn trash_dir() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+    dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("Trash")
 }
 
-pub(super) fn trash_one(home: &Path, path: &Path) -> io::Result<PathBuf> {
+/// `mounts` are the `mount_points`, read once for a batch.
+pub(super) fn trash_one(home: &Path, path: &Path, mounts: &[PathBuf]) -> io::Result<PathBuf> {
     let abs = absolute(path)?;
     let is_dir = fs::symlink_metadata(&abs)?.is_dir();
     let dir = abs
         .parent()
         .ok_or_else(|| invalid("parent folder missing"))?;
-    let (root, topdir) = trash_root(home, dir, prepare_trash)?;
+    let (root, topdir) = trash_root(home, dir, mounts, prepare_trash)?;
     let files = root.join("files");
     let info = root.join("info");
     let original = topdir
@@ -166,10 +166,10 @@ fn info_file(info: &Path, item: &Path) -> PathBuf {
 fn trash_root(
     home: &Path,
     dir: &Path,
+    mounts: &[PathBuf],
     prepare: impl Fn(&Path) -> io::Result<()>,
 ) -> io::Result<(PathBuf, Option<PathBuf>)> {
     let dev = fs::metadata(dir)?.dev();
-    let mounts = mount_points()?;
     let mounted_at = |p: &Path| {
         mounts
             .iter()
@@ -208,13 +208,13 @@ fn trash_root(
 }
 
 /// Verifies where a redo would send an item without creating Trash folders.
-pub(super) fn check_trash(home: &Path, item: &Path) -> io::Result<()> {
+pub(super) fn check_trash(home: &Path, item: &Path, mounts: &[PathBuf]) -> io::Result<()> {
     let path = absolute(item)?;
     let parent = path
         .parent()
         .ok_or_else(|| invalid("parent folder missing"))?;
     writable_folder(parent)?;
-    trash_root(home, parent, |root| {
+    trash_root(home, parent, mounts, |root| {
         for path in [root.to_owned(), root.join("files"), root.join("info")] {
             match check_private(&path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -359,22 +359,26 @@ pub(super) fn mount_points() -> io::Result<Vec<PathBuf>> {
         .split(|&b| b == b'\n')
         .filter_map(|line| {
             let mount = line.split(|&b| b == b' ').nth(4)?;
-            let mut path = Vec::new();
-            let mut rest = mount;
-            while let [first, tail @ ..] = rest {
-                if let [b'\\', a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7', remaining @ ..] =
-                    rest
-                {
-                    path.push((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'));
-                    rest = remaining;
-                } else {
-                    path.push(*first);
-                    rest = tail;
-                }
-            }
-            Some(PathBuf::from(OsString::from_vec(path)))
+            Some(PathBuf::from(unescape_mount_field(mount)))
         })
         .collect())
+}
+
+/// A field of `/proc/self/mounts` or `mountinfo`, where the kernel writes
+/// spaces and other separators as octal escapes such as `\040`.
+pub fn unescape_mount_field(field: &[u8]) -> OsString {
+    let mut out = Vec::new();
+    let mut rest = field;
+    while let [first, tail @ ..] = rest {
+        if let [b'\\', a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7', remaining @ ..] = rest {
+            out.push((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'));
+            rest = remaining;
+        } else {
+            out.push(*first);
+            rest = tail;
+        }
+    }
+    OsString::from_vec(out)
 }
 
 /// The real paths of the items shown at the top of Trash.
@@ -401,13 +405,10 @@ fn items_at(home: &Path, mounts: &[PathBuf]) -> Vec<PathBuf> {
         if !owned_dir(&root) || !owned_dir(&files) {
             continue;
         }
-        if let Ok(entries) = fs::read_dir(files) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if absolute(&path).is_ok_and(|path| seen.insert(path)) {
-                    paths.push(path);
-                }
-            }
+        // Two mounts can lead to one Trash.
+        if files.canonicalize().is_ok_and(|real| seen.insert(real)) {
+            let entries = fs::read_dir(files).into_iter().flatten().flatten();
+            paths.extend(entries.map(|entry| entry.path()));
         }
     }
     paths

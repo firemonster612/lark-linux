@@ -59,18 +59,24 @@ impl Browser {
         let mut rows = Vec::new();
         let mut edits = Vec::new();
         if on("menu.cut") {
-            edits.push(tile(g::CUT, "Cut", "Ctrl+X", !in_trash, |b, _, cx| {
-                b.copy_selection(true, cx)
-            }));
+            edits.push(tile(
+                g::CUT,
+                "Cut",
+                "Cut",
+                "Ctrl+X",
+                !in_trash,
+                |b, _, cx| b.copy_selection(true, cx),
+            ));
         }
         if on("menu.copy") {
-            edits.push(tile(g::COPY, "Copy", "Ctrl+C", true, |b, _, cx| {
+            edits.push(tile(g::COPY, "Copy", "Copy", "Ctrl+C", true, |b, _, cx| {
                 b.copy_selection(false, cx)
             }));
         }
         if on("menu.rename") {
             edits.push(tile(
                 g::RENAME,
+                "Rename",
                 "Rename",
                 "F2",
                 one && !in_trash,
@@ -81,12 +87,14 @@ impl Browser {
             Removal::Forget if on(controls::FORGET.choice.id) => edits.push(tile(
                 controls::FORGET.icon,
                 controls::FORGET.label,
-                controls::FORGET.keys,
+                controls::FORGET.choice.label,
+                "",
                 true,
                 |b, _, cx| b.forget_recent(cx),
             )),
             Removal::Delete => edits.push(tile(
                 g::DELETE_PERMANENTLY,
+                "Delete",
                 "Delete permanently",
                 "Shift+Delete",
                 true,
@@ -95,12 +103,14 @@ impl Browser {
             Removal::Restore if on("menu.trash") => edits.push(tile(
                 g::PUT_BACK,
                 "Put back",
+                "Put back",
                 "",
                 spot == TrashSpot::Top,
                 |b, _, cx| b.restore_selection(cx),
             )),
             Removal::Trash if on("menu.trash") => edits.push(tile(
                 g::TRASH,
+                "Trash",
                 "Move to Trash",
                 "Delete",
                 true,
@@ -111,6 +121,7 @@ impl Browser {
         if !in_trash && !recent && on("menu.duplicate") {
             edits.push(tile(
                 g::DUPLICATE,
+                "Duplicate",
                 "Duplicate here",
                 "",
                 self.writable(),
@@ -197,7 +208,7 @@ impl Browser {
             }
         }
         if let Some(dir) = &folder {
-            let (beside_dir, tab_dir, window_dir) = (dir.clone(), dir.clone(), dir.clone());
+            let dir = dir.clone();
             add(
                 &mut rows,
                 on("menu.open_split"),
@@ -206,42 +217,12 @@ impl Browser {
                     "Open beside",
                     "Ctrl+Enter",
                     true,
-                    move |b, window, cx| b.open_in_other_pane(beside_dir.clone(), window, cx),
+                    move |b, window, cx| b.open_in_other_pane(dir.clone(), window, cx),
                 )],
             );
-            add(
-                &mut rows,
-                on("menu.open_tab"),
-                [item(
-                    g::NEW_DESK,
-                    "Open in new desk",
-                    "",
-                    true,
-                    move |b, window, cx| b.open_tab(tab_dir.clone(), window, cx),
-                )],
-            );
-            add(
-                &mut rows,
-                on("menu.open_window"),
-                [item(
-                    g::NEW_WINDOW,
-                    "Open in new window",
-                    "",
-                    true,
-                    move |b, _, cx| b.open_window(window_dir.clone(), cx),
-                )],
-            );
-            add(
-                &mut rows,
-                on("menu.terminal"),
-                [item(
-                    g::TERMINAL,
-                    "Open terminal here",
-                    "",
-                    true,
-                    |b, _, cx| b.terminal_here(cx),
-                )],
-            );
+            if !self.open_in_rows().is_empty() {
+                rows.push(branch(g::NEW_WINDOW, "Open in", Branch::OpenIn));
+            }
         }
         add(
             &mut rows,
@@ -277,12 +258,12 @@ impl Browser {
             let dir = dir.clone();
             add(
                 &mut rows,
-                on("menu.paste_into"),
+                on("menu.paste_into") && self.can_paste(),
                 [item(
                     g::PASTE,
                     "Paste into folder",
                     "",
-                    self.can_paste(),
+                    true,
                     move |b, _, cx| b.paste_into(dir.clone(), cx),
                 )],
             );
@@ -308,24 +289,6 @@ impl Browser {
             }));
         }
         if !in_trash {
-            let paths = Rc::new(self.selected_paths());
-            let tags = Tag::ALL.into_iter().map(|tag| {
-                let paths = paths.clone();
-                Stop {
-                    look: Look::Tag {
-                        tag,
-                        on: paths.iter().all(|p| self.saved.settings.has_tag(p, tag)),
-                    },
-                    enabled: true,
-                    keep_open: false,
-                    run: run(move |b, _, cx| b.toggle_tag(&paths, tag, cx)),
-                }
-            });
-            add(
-                &mut rows,
-                on("menu.tags"),
-                [Row::Group(None, tags.collect())],
-            );
             add(
                 &mut rows,
                 on("menu.compress"),
@@ -337,7 +300,7 @@ impl Browser {
                     |b, window, cx| b.compress_selection(window, cx),
                 )],
             );
-            if move_to_folder_available(paths.len(), self.writable())
+            if move_to_folder_available(self.pane.selected.len(), self.writable())
                 && on(controls::MOVE_NEW_FOLDER.choice.id)
             {
                 rows.push(command(controls::MOVE_NEW_FOLDER, true, |b, _, cx| {
@@ -375,6 +338,33 @@ impl Browser {
         {
             rows.push(branch(g::COPY_PATH, "Copy as", Branch::CopyAs));
         }
+        let pick_link = alt && on("menu.create_link_in");
+        if self.link_allowed() && (on("menu.create_link") || pick_link) {
+            rows.push(item(
+                g::LINK,
+                if pick_link {
+                    "Create link in…"
+                } else {
+                    "Create link"
+                },
+                "",
+                true,
+                move |b, _, cx| b.create_link(pick_link, cx),
+            ));
+        }
+        rows.push(Row::Separator);
+        if !in_trash && on("menu.tags") {
+            let tags = Tag::ALL.into_iter().map(|tag| Stop {
+                look: Look::Tag {
+                    tag,
+                    on: self.menu.as_ref().is_some_and(|m| m.tags.contains(&tag)),
+                },
+                enabled: true,
+                keep_open: false,
+                run: run(move |b, _, cx| b.toggle_tag(&b.selected_paths(), tag, cx)),
+            });
+            rows.push(Row::Group(g::TAG, "Tags", tags.collect()));
+        }
         if let Some(dir) = folder {
             let (icon, label) = if self.saved.settings.favorites().contains(&dir) {
                 (g::UNFAVORITE, "Remove from favorites")
@@ -394,28 +384,13 @@ impl Browser {
                 b.disk_usage(w, cx)
             }));
         }
-        let pick_link = alt && on("menu.create_link_in");
-        if self.link_allowed() && (on("menu.create_link") || pick_link) {
-            rows.push(item(
-                g::LINK,
-                if pick_link {
-                    "Create link in…"
-                } else {
-                    "Create link"
-                },
-                "",
-                true,
-                move |b, _, cx| b.create_link(pick_link, cx),
-            ));
-        }
-        rows.push(Row::Separator);
         add(
             &mut rows,
             on("menu.properties"),
             [item(
                 g::PROPERTIES,
                 "Properties",
-                "",
+                "Alt+Enter",
                 true,
                 |b, window, cx| b.show_properties(window, cx),
             )],
@@ -424,6 +399,12 @@ impl Browser {
             rows.push(flyout(controls::ACTIONS, Branch::Actions));
         }
         rows
+    }
+
+    pub(in crate::ui::menu) fn shared_tags(&self) -> Vec<Tag> {
+        let paths = self.selected_paths();
+        let shared = |tag: &Tag| paths.iter().all(|p| self.saved.settings.has_tag(p, *tag));
+        Tag::ALL.into_iter().filter(shared).collect()
     }
 
     fn other_pane_dir(&self) -> Option<std::path::PathBuf> {

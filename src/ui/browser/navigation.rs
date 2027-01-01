@@ -7,11 +7,12 @@ use std::sync::Arc;
 use gpui::{Context, UniformListScrollHandle};
 
 use super::{Browser, Column, PendingScroll};
-use crate::browse::listing::{child_counts, read_listing, Listing};
+use crate::browse::listing::{count_children, read_listing, Listing};
 use crate::browse::pane::{visible_order, Pane, Pick};
 use crate::browse::view::View;
 use crate::browse::{places, tags};
 use crate::ui::actions::{trash_spot, TrashSpot};
+use crate::ui::preview::SETTLE;
 
 impl Browser {
     /// False at a remote root and at the top of a Trash, whose parent is
@@ -115,67 +116,101 @@ impl Browser {
     }
 
     pub(in crate::ui) fn reload(&mut self, cx: &mut Context<Self>) {
-        let top = self.scroll_top();
-        self.pane.reload(top);
-        self.after_reload(cx);
+        self.reload_folder(None, cx);
+        self.load_places(cx);
     }
 
-    /// Reloads the pane's folder and selects `pick` in it.
-    pub(in crate::ui) fn reload_selecting(&mut self, pick: Pick, cx: &mut Context<Self>) {
-        self.pane.reload_selecting(pick, 0);
-        self.after_reload(cx);
-    }
-
-    fn after_reload(&mut self, cx: &mut Context<Self>) {
+    /// Reloads the pane's folder and columns without the places, selecting
+    /// `pick`, or else keeping the selection and scroll position. A desk not
+    /// shown yet reads its folders then.
+    pub(in crate::ui) fn reload_folder(&mut self, pick: Option<Pick>, cx: &mut Context<Self>) {
+        if self.unread {
+            return;
+        }
+        match pick {
+            Some(pick) => self.pane.reload_selecting(pick, 0),
+            None => {
+                let top = self.scroll_top();
+                self.pane.reload(top)
+            }
+        };
         self.columns.clear();
         self.after_begin(cx);
-        self.load_places(cx);
     }
 
     /// Starts reading the pane's folder after a navigation or reload.
     pub(in crate::ui) fn after_begin(&mut self, cx: &mut Context<Self>) {
         self.thumbs.cancel_queued();
+        self.watch.renew();
+        self.unread = false;
         self.scroll_columns_to_end = true;
         let id = self.pane_id;
         let generation = self.pane.generation();
         let epoch = self.saved.tag_epoch;
         let read = self.scoped_reader();
         cx.spawn(async move |this, cx| {
-            let worker = cx.background_executor().clone();
-            let (result, observed) = worker
+            let (result, observed) = cx
+                .background_executor()
                 .spawn(async move {
                     let listing = read();
                     let observed = listing.as_ref().map(tags::observe).unwrap_or_default();
                     (listing, observed)
                 })
                 .await;
-            let listing = this
-                .update(cx, |this, cx| {
-                    this.with_pane(id, |this| {
-                        if this.pane.generation() == generation {
-                            this.observe_tags(epoch, observed);
-                        }
-                        let applied = this.loaded(generation, result, cx);
-                        this.pane.listing.clone().filter(|_| applied)
-                    })
+            this.update(cx, |this, cx| {
+                this.with_pane(id, |this| {
+                    if this.pane.generation() == generation {
+                        this.observe_tags(epoch, observed);
+                    }
+                    if this.loaded(generation, result, cx) {
+                        this.count_items(cx);
+                    }
                 })
-                .ok()
-                .flatten()
-                .flatten();
-            if let Some(listing) = listing {
-                let counts = worker
-                    .spawn(async move { child_counts(&listing.entries) })
-                    .await;
-                this.update(cx, |this, cx| {
-                    this.with_pane(id, |this| this.pane.counts_loaded(generation, counts));
-                    cx.notify();
-                })
-                .ok();
-            }
+            })
+            .ok();
         })
         .detach();
         self.sync_columns(cx);
         cx.notify();
+    }
+
+    /// Counts the items in the pane's folders that have no count, on a worker,
+    /// one count at a time for each folder opened.
+    pub(in crate::ui) fn count_items(&mut self, cx: &mut Context<Self>) {
+        let Some(listing) = self
+            .pane
+            .listing
+            .clone()
+            .filter(|_| self.pane.misses_counts())
+        else {
+            return;
+        };
+        let generation = Some(self.pane.generation());
+        if std::mem::replace(&mut self.counting, generation) == generation {
+            return;
+        }
+        let mut counts = self.pane.counts.clone();
+        let id = self.pane_id;
+        self.run(
+            move || {
+                count_children(&listing.entries, &mut counts);
+                (listing, counts)
+            },
+            move |this, (listing, counts), cx| {
+                this.with_pane(id, |this| {
+                    this.pane.counts_loaded(&listing, &counts);
+                    if this.counting == generation {
+                        this.counting = None;
+                        let now = this.pane.listing.as_ref();
+                        if now.is_some_and(|now| !Arc::ptr_eq(now, &listing)) {
+                            this.count_items(cx);
+                        }
+                    }
+                });
+                cx.notify();
+            },
+            cx,
+        );
     }
 
     pub(super) fn loaded(
@@ -200,13 +235,16 @@ impl Browser {
 
     // ----- Miller columns -----
 
-    /// Loads the folders the columns view needs and drops the rest.
+    /// Loads the folders the columns view needs and drops the rest. The
+    /// selected folder waits for the selection to rest, so holding an arrow
+    /// key doesn't read every folder it passes.
     pub(in crate::ui) fn sync_columns(&mut self, cx: &mut Context<Self>) {
         if self.view() != View::Columns {
             self.columns.clear();
             return;
         }
         let mut wanted = self.column_chain();
+        let ancestors = wanted.len();
         if let Some(lead) = self.single_lead().filter(|e| e.is_dir) {
             wanted.push(lead.path.clone());
         }
@@ -216,15 +254,19 @@ impl Browser {
             if self.columns.contains_key(dir) {
                 continue;
             }
-            self.columns.insert(dir.clone(), Column::Loading);
+            let settles = i >= ancestors;
             let highlight = wanted
                 .get(i + 1)
                 .cloned()
                 .or_else(|| Some(self.pane.dir.clone()));
-            let dir = dir.clone();
             let id = self.pane_id;
             let epoch = self.saved.tag_epoch;
-            cx.spawn(async move |this, cx| {
+            let key = dir.clone();
+            let dir = dir.clone();
+            let read = cx.spawn(async move |this, cx| {
+                if settles {
+                    cx.background_executor().timer(SETTLE).await;
+                }
                 let path = dir.clone();
                 let (result, observed) = cx
                     .background_executor()
@@ -236,16 +278,14 @@ impl Browser {
                     .await;
                 this.update(cx, |this, cx| {
                     this.with_pane(id, |this| {
-                        if this.columns.contains_key(&dir) {
-                            this.observe_tags(epoch, observed);
-                            this.column_loaded(dir, highlight, result);
-                        }
+                        this.observe_tags(epoch, observed);
+                        this.column_loaded(dir, highlight, result);
                     });
                     cx.notify();
                 })
                 .ok();
-            })
-            .detach();
+            });
+            self.columns.insert(key, Column::Loading { _read: read });
         }
     }
 
@@ -255,9 +295,6 @@ impl Browser {
         highlight: Option<PathBuf>,
         result: Result<Listing, String>,
     ) {
-        if !self.columns.contains_key(&dir) {
-            return;
-        }
         let column = match result {
             Ok(listing) => {
                 let visible = visible_order(&listing.entries, self.display, "");

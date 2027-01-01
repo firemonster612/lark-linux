@@ -23,6 +23,8 @@ use gpui::{
 };
 use image::{Frame, RgbaImage};
 
+use super::retired::Retired;
+use super::viewer_bar::{bar, tool, FRAME_R};
 use crate::ui::theme::Theme;
 use crate::ui::widgets::body_text;
 use mesh::Mesh;
@@ -63,15 +65,15 @@ pub(super) struct Model {
     wireframe: bool,
     /// The latest finished frame, shown stretched to the view until the next.
     frame: Option<Arc<RenderImage>>,
-    /// Replaced frames to remove from the sprite atlas on the next render.
-    retired: Vec<Arc<RenderImage>>,
+    retired: Retired,
     /// The view's size in device pixels and logical height, from the last layout.
     view: Option<((u32, u32), f32)>,
     /// Supersample the next render. Cleared by input, set once input stops.
     fine: bool,
     drag: Option<Drag>,
     render: RenderJob,
-    /// Tells a running load or render that the preview closed.
+    /// Tells a running render that the preview closed. A running load ends by
+    /// itself.
     cancel: Arc<AtomicBool>,
     _load: Task<()>,
     refine_task: Option<Task<()>>,
@@ -103,9 +105,7 @@ impl Model {
             .ok();
         });
         cx.on_release(|this, cx| {
-            for image in this.retired.drain(..).chain(this.frame.take()) {
-                cx.drop_image(image, None);
-            }
+            this.retired.release(this.frame.take(), cx);
         })
         .detach();
         Model {
@@ -115,7 +115,7 @@ impl Model {
             fitted: false,
             wireframe: false,
             frame: None,
-            retired: Vec::new(),
+            retired: Retired::default(),
             view: None,
             fine: true,
             drag: None,
@@ -145,7 +145,8 @@ impl Model {
         self.interact(cx);
     }
 
-    fn request(&mut self, cx: &mut Context<Self>) {
+    /// Renders the model again with the current camera and theme.
+    pub(super) fn request(&mut self, cx: &mut Context<Self>) {
         match &mut self.render {
             RenderJob::Running { stale, .. } => *stale = true,
             RenderJob::Idle => self.start_render(cx),
@@ -190,7 +191,9 @@ impl Model {
                     RenderJob::Idle => false,
                 };
                 if let Some(f) = frame.and_then(to_image) {
-                    this.retired.extend(this.frame.replace(f));
+                    if let Some(old) = this.frame.replace(f) {
+                        this.retired.push(old);
+                    }
                     cx.notify();
                 }
                 if stale {
@@ -292,8 +295,8 @@ fn triangles(n: usize) -> String {
 
 impl Render for Model {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        for image in self.retired.drain(..) {
-            cx.drop_image(image, Some(window));
+        for image in self.retired.next_render() {
+            window.drop_image(image).ok();
         }
         let t = &self.theme;
         let entity = cx.entity();
@@ -309,12 +312,11 @@ impl Render for Model {
             State::Ready(mesh) if width >= 360.0 => Some(triangles(mesh.triangles.len())),
             _ => None,
         };
-        div()
-            .id("model-preview")
-            .bg(t.preview_body)
+        let stage = div()
+            .id("model-stage")
             .relative()
-            .size_full()
-            .overflow_hidden()
+            .flex_1()
+            .min_h_0()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e, _, cx| this.mouse_down(e, cx)),
@@ -342,7 +344,15 @@ impl Render for Model {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(body_text("model-message", m, t)),
                 )
-            })
+            });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(FRAME_R))
+            .bg(t.paper_low)
+            .child(stage)
             .when(matches!(self.state, State::Ready(_)), |d| {
                 d.child(controls(t, self.wireframe, stats, width, cx))
             })
@@ -391,75 +401,84 @@ fn controls(
     width: f32,
     cx: &mut Context<Model>,
 ) -> impl IntoElement {
-    let button = |id: &'static str, label: &'static str, on: bool| {
-        div()
-            .id(id)
-            .px(px(10.))
-            .h(px(24.))
-            .flex()
-            .items_center()
-            .rounded_full()
-            .text_size(px(12.))
-            .text_color(if on { t.accent_text } else { t.fg2 })
-            .when(on, |d| d.bg(t.segment_on))
-            .hover(|d| d.text_color(t.fg))
-            .active(|d| d.opacity(0.7))
-            // Keep keyboard focus with the parent, which owns the shortcuts.
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-            .child(label)
-    };
     let hint = (width >= 640.0).then_some("Drag to turn · Shift-drag to move · Scroll to zoom");
-    div()
-        .absolute()
-        .left(px(12.))
-        .right(px(12.))
-        .bottom(px(10.))
-        .flex()
-        .items_center()
-        .gap(px(8.))
+    let info = stats.map(|s| match hint {
+        Some(h) => format!("{s} · {h}"),
+        None => s,
+    });
+    let button = |id: &'static str, label: &'static str, on: bool| {
+        tool(id, on, true, t).px(px(8.)).child(label)
+    };
+    bar(t)
         .child(
             div()
                 .flex_1()
                 .min_w_0()
+                .pl(px(7.))
                 .truncate()
-                .text_size(px(11.))
-                .text_color(t.fg2)
-                .when_some(stats, |d, s| {
-                    d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(body_text(
-                            "model-info",
-                            match hint {
-                                Some(h) => format!("{s} · {h}"),
-                                None => s,
-                            },
-                            t,
-                        ))
-                }),
+                .children(info.map(|info| body_text("model-info", info, t))),
         )
         .child(
-            div()
-                .flex()
-                .flex_none()
-                .gap(px(2.))
-                .p(px(2.))
-                .rounded_full()
-                .bg(t.segment_bg)
-                // Clicks here don't start a drag in the view below.
-                .occlude()
-                .child(
-                    button("model-reset", "Reset", false)
-                        .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
-                )
-                .child(
-                    button("model-wireframe", "Wireframe", wireframe)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_wireframe(cx))),
-                ),
+            button("model-reset", "Reset", false)
+                .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
+        )
+        .child(
+            button("model-wireframe", "Wireframe", wireframe)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_wireframe(cx))),
         )
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Preview, Slot, Viewer, ViewerKey};
     use super::*;
+    use crate::ui::theme;
+
+    #[test]
+    fn a_theme_change_shades_the_model_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.obj");
+        std::fs::write(&path, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        gpui::Application::headless().run(move |cx| {
+            let mut preview = Preview::new(cx);
+            let model = cx.new(|cx| Model::new(path.clone(), theme::daylight(), cx));
+            preview.viewer = Some(Slot {
+                key: ViewerKey {
+                    path,
+                    viewer: Viewer::Model,
+                    is_dir: false,
+                    source: None,
+                },
+                view: Some(model.clone().into()),
+                _load: Task::ready(()),
+            });
+            model.update(cx, |m, cx| {
+                let size = gpui::size(px(64.), px(48.));
+                m.layout(Bounds::new(Point::default(), size), 1., cx)
+            });
+            cx.spawn(async move |cx| {
+                let settled = async |cx: &mut gpui::AsyncApp| loop {
+                    let frame = model.read_with(cx, |m, _| {
+                        let idle = matches!(m.render, RenderJob::Idle);
+                        m.frame.clone().filter(|_| idle)
+                    });
+                    if let Some(frame) = frame.unwrap() {
+                        break frame.as_bytes(0).unwrap().to_vec();
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(5))
+                        .await;
+                };
+                let light = settled(cx).await;
+                cx.update(|cx| preview.apply_theme(&theme::graphite(), cx))
+                    .unwrap();
+                assert!(settled(cx).await != light);
+                cx.update(|cx| cx.quit()).unwrap();
+            })
+            .detach();
+        });
+        drop(dir);
+    }
 
     #[test]
     fn supports_model_extensions_in_any_case() {

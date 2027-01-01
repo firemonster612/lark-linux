@@ -1,7 +1,7 @@
 //! Where pages sit at a scale, the scale that fits the view, and the
 //! resolution to paint a page at.
 
-use super::{ACTUAL, BOTTOM, GAP, MAX_PAGE_PX, MAX_ZOOM, MIN_ZOOM, PAD};
+use super::{ACTUAL, GAP, MAX_PAGE_PX, MAX_ZOOM, MIN_ZOOM, PAD};
 
 /// Page positions at one scale, in logical pixels.
 pub(super) struct Layout {
@@ -23,7 +23,7 @@ impl Layout {
         Layout {
             tops,
             widest,
-            height: y - GAP + BOTTOM,
+            height: y - GAP + PAD,
         }
     }
 
@@ -46,7 +46,7 @@ pub(super) fn fit_scale(sizes: &[(f32, f32)], (view_w, view_h): (f32, f32)) -> f
     };
     let wide = (view_w - 2. * PAD).max(40.) / w;
     let scale = if w > h {
-        wide.min((view_h - PAD - BOTTOM).max(40.) / h)
+        wide.min((view_h - 2. * PAD).max(40.) / h)
     } else {
         wide
     };
@@ -58,7 +58,7 @@ pub(super) fn fit_scale(sizes: &[(f32, f32)], (view_w, view_h): (f32, f32)) -> f
 pub(super) fn paint_dpi(device: f32, longest_pt: f32) -> u32 {
     let wanted = (device * 72. / 24.).ceil() * 24.;
     let cap = MAX_PAGE_PX * 72. / longest_pt.max(1.);
-    wanted.min(cap).clamp(24., 600.) as u32
+    wanted.min(cap).clamp(1., 600.) as u32
 }
 
 #[cfg(test)]
@@ -73,7 +73,7 @@ mod tests {
         let portrait = fit_scale(&[LETTER], view);
         assert!((portrait * 612. - (900. - 2. * PAD)).abs() < 0.01);
         let slide = fit_scale(&[(960., 540.)], view);
-        assert!(slide * 540. <= 500. - PAD - BOTTOM + 0.01);
+        assert!(slide * 540. <= 500. - 2. * PAD + 0.01);
         assert!(slide * 960. <= 900.);
     }
     #[test]
@@ -87,7 +87,7 @@ mod tests {
         assert_eq!(layout.page_at(PAD + 800.), 0);
         assert_eq!(layout.page_at(PAD + 792. + GAP), 1);
         assert_eq!(layout.page_at(1e6), 2);
-        assert_eq!(layout.height, PAD + 3. * 792. + 2. * GAP + BOTTOM);
+        assert_eq!(layout.height, PAD + 3. * 792. + 2. * GAP + PAD);
         assert_eq!(layout.width(300.), 612. + 2. * PAD);
         assert_eq!(layout.width(2000.), 2000.);
     }
@@ -97,5 +97,6 @@ mod tests {
         assert_eq!(paint_dpi(ACTUAL * 2.05, 792.), 216);
         // A 200-inch poster isn't painted at full resolution.
         assert_eq!(paint_dpi(ACTUAL * 2., 7200.), 40);
+        assert_eq!(paint_dpi(ACTUAL, 50_000.), 5);
     }
 }

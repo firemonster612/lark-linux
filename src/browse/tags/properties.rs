@@ -17,7 +17,7 @@ use proptest::prelude::*;
 
 use super::{read, toggle, Tag, TAG_ATTRIBUTE};
 use crate::browse::listing::read_listing;
-use crate::browse::settings::Settings;
+use crate::browse::settings::{Settings, Synced};
 
 /// Lark's toggles use two tags; other apps also write a name Lark ignores.
 const NAMES: [&str; 3] = ["Work", "Ideas", "Travel"];
@@ -89,6 +89,7 @@ fn run(steps: Vec<Step>) -> Result<(), TestCaseError> {
     let file = dir.path().join("tagged");
     fs::write(&file, b"").unwrap();
     let mut settings = Settings::default();
+    let mut synced = Synced::default();
     let mut writable = true;
     // Names another app added to each file, which Lark must keep until the
     // user toggles that tag again.
@@ -160,8 +161,9 @@ fn run(steps: Vec<Step>) -> Result<(), TestCaseError> {
                 writable = true;
             }
             Step::Restart => {
-                settings.save(&prefs).unwrap();
+                settings.save(&prefs, &mut synced).unwrap();
                 settings = Settings::load(&prefs).unwrap().unwrap();
+                synced = Synced::of(&settings);
                 settings.migrate_tags();
             }
         }

@@ -85,7 +85,7 @@ fn command(
     enabled: bool,
     f: impl Fn(&mut Browser, &mut Window, &mut Context<Browser>) + 'static,
 ) -> Row {
-    item(name.icon, name.label, name.keys, enabled, f)
+    item(name.icon, name.label, "", enabled, f)
 }
 
 fn flyout(name: controls::MenuCommand, submenu: Branch) -> Row {

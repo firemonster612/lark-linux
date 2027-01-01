@@ -1,5 +1,6 @@
 //! One level of fly-outs. The parent keeps keyboard focus and the two
 //! sheets have separate scroll positions and highlights.
+use super::keys::neighbors;
 use super::*;
 use std::time::Duration;
 
@@ -11,14 +12,21 @@ pub(super) enum Branch {
     Templates,
     Wallpaper,
     CopyAs,
+    OpenIn,
     Rotate,
     Actions,
 }
 
+/// How far a submenu covers its parent, which ends it at the lit row's edge.
+const OVERLAP: f32 = PAD;
+
 pub(super) struct Submenu {
     pub branch: Branch,
+    anchor: Anchor,
     pub highlight: Option<usize>,
     pub scroll: ScrollHandle,
+    steady: Steady,
+    presence: Presence,
 }
 
 impl Stop {
@@ -49,6 +57,7 @@ impl Browser {
             return;
         }
         menu.hover_task = None;
+        menu.by_keys = false;
         if level == Level::Child {
             if let Some(sub) = &mut menu.submenu {
                 sub.highlight = Some(ix);
@@ -80,10 +89,19 @@ impl Browser {
             return;
         };
         menu.hover_task = None;
+        let mut presence = Presence::hidden_with(QUICK);
+        presence.show();
         menu.submenu = branch.map(|branch| Submenu {
             branch,
+            presence,
+            anchor: Anchor {
+                at: Point::default(),
+                corner: Corner::TopLeft,
+                top: None,
+            },
             highlight: keyboard.then_some(0),
             scroll: ScrollHandle::new(),
+            steady: Steady::default(),
         });
         cx.notify();
     }
@@ -98,7 +116,7 @@ impl Browser {
             return;
         }
         if let Some((rows, Some(at))) = self.menu_stops() {
-            if let Some(tiles) = tile_range(&rows).filter(|tiles| tiles.contains(&at)) {
+            if let Some(tiles) = neighbors(&rows, at) {
                 let enabled: Vec<_> = stops(&rows)
                     .enumerate()
                     .filter(|(i, stop)| tiles.contains(i) && stop.enabled)
@@ -124,46 +142,66 @@ impl Browser {
     }
 
     pub(super) fn keyboard_rows(&mut self) -> Option<(Vec<Row>, Option<usize>)> {
-        if let Some(sub) = self.menu.as_ref()?.submenu.as_ref() {
-            return Some((self.submenu_rows(sub.branch), sub.highlight));
+        if self.menu.as_ref()?.submenu.is_some() {
+            return self.submenu_stops();
         }
         self.menu_stops()
     }
 
+    fn submenu_stops(&mut self) -> Option<(Vec<Row>, Option<usize>)> {
+        let rows = self.submenu_rows(self.menu.as_ref()?.submenu.as_ref()?.branch);
+        let sub = self.menu.as_mut()?.submenu.as_mut()?;
+        sub.steady
+            .follow(&rows, &mut sub.highlight, &mut sub.anchor, &sub.scroll);
+        Some((rows, sub.highlight))
+    }
+
     pub(super) fn render_submenu(
-        &self,
+        &mut self,
         parent: &[Row],
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
+        let (rows, highlight) = self.submenu_stops()?;
+        let sub = self.menu.as_mut()?.submenu.as_mut()?;
+        let p = sub.presence.tick(window, cx).unwrap_or(1.);
         let menu = self.menu.as_ref()?;
         let sub = menu.submenu.as_ref()?;
         let index = parent
             .iter()
             .position(|row| matches!(row, Row::Stop(stop) if stop.branch() == Some(sub.branch)))?;
-        let rows = self.submenu_rows(sub.branch);
         if rows.is_empty() {
             return None;
         }
         let bounds = menu.scroll.bounds();
-        let top = bounds.top()
-            + menu.scroll.offset().y
-            + px(parent[..index].iter().map(Row::height).sum());
+        // `bounds` is a frame old, before late rows moved the sheet.
+        let sheet_top = menu
+            .anchor
+            .top
+            .map_or(bounds.top(), |top| px(top.max(MARGIN)));
+        let top =
+            sheet_top + menu.scroll.offset().y + px(parent[..index].iter().map(Row::height).sum());
         let viewport = window.viewport_size();
         let h = rows.iter().map(Row::height).sum::<f32>() + 2. * PAD;
         let y = top.clamp(
             px(MARGIN),
             (viewport.height - px(h + MARGIN)).max(px(MARGIN)),
         );
-        let x = if bounds.right() + px(MENU_W + MARGIN) <= viewport.width {
-            bounds.right()
+        let w = sheet::width(&rows, window);
+        let right = bounds.right() - px(OVERLAP);
+        let (x, corner) = if right + px(w + MARGIN) <= viewport.width {
+            (right, Corner::TopLeft)
         } else {
-            (bounds.left() - px(MENU_W)).max(px(MARGIN))
+            let left = (bounds.left() + px(OVERLAP)).max(px(w + MARGIN));
+            (left, Corner::TopRight)
         };
-        let list = self.menu_rows_view(&rows, sub.highlight, Level::Child, &sub.scroll, cx);
-        let sheet = self
-            .menu_sheet(list, &rows, point(x, y), Corner::TopLeft, 1., window)
-            .occlude();
+        let list = self.menu_rows_view(&rows, highlight, Level::Child, &sub.scroll, cx);
+        let anchor = Anchor {
+            at: point(x, y),
+            corner,
+            ..sub.anchor
+        };
+        let sheet = self.menu_sheet(list, &rows, anchor, p, window).occlude();
         Some(div().id("submenu").absolute().size_full().child(sheet))
     }
 }

@@ -16,7 +16,7 @@ use gpui::{
 use crate::browse::listing::{read_listing, Listing};
 use crate::browse::pane::Display;
 use crate::browse::places::{self, Place};
-use crate::browse::settings::{config_file, Scheme, Settings, Tag};
+use crate::browse::settings::{config_file, Scheme, Settings, Synced, Tag};
 use crate::browse::view::{SortKey, View};
 use crate::browse::{recent, tagged, tags};
 
@@ -42,21 +42,52 @@ actions!(
 
 type TagTarget = (PathBuf, Option<tags::Identity>);
 
-/// The settings file as far as saving goes. Only a file that was read can
-/// be written, so a save never replaces settings that are still on disk.
+/// What a window's first frame needs from disk, read while GPUI starts.
+#[derive(Clone)]
+pub(super) struct Loaded {
+    pub settings: Settings,
+    synced: Synced,
+    /// Why the settings file couldn't be read.
+    pub error: Option<String>,
+    kde: kde::Installed,
+}
+
+impl Loaded {
+    /// Blocking. Without saved settings, pins the default favorites.
+    pub fn read() -> Self {
+        let (settings, error) = match config_file().map(|file| Settings::load(&file)) {
+            Some(Ok(settings)) => (settings, None),
+            Some(Err(e)) => (None, Some(e)),
+            None => (None, None),
+        };
+        let settings = settings.unwrap_or_else(|| {
+            let mut settings = Settings::default();
+            for place in places::favorites(&places::home()) {
+                settings.toggle_favorite(&place.path);
+            }
+            settings
+        });
+        Loaded {
+            synced: Synced::of(&settings),
+            settings,
+            error,
+            kde: kde::scan(),
+        }
+    }
+}
+
+/// The settings file as far as saving goes.
 enum Disk {
-    Loading,
     /// The file couldn't be read, so it is never written.
     Unreadable,
     Idle,
     Writing,
 }
 
-/// Tag changes run one at a time, once the settings that store their
-/// fallbacks have loaded.
+/// Tag changes run one at a time, after tags from older settings moved onto
+/// their files.
 #[derive(PartialEq)]
 enum Tagging {
-    Loading,
     Idle,
     Running,
 }
@@ -73,27 +104,29 @@ pub(super) struct Saved {
     /// follows it, and quitting writes them.
     dirty: bool,
     /// Held while writing, so the write on quit waits for one in progress.
-    lock: Arc<Mutex<()>>,
+    synced: Arc<Mutex<Synced>>,
     pub system_dark: bool,
-    /// KDE color schemes, None until the first scan finishes.
-    pub kde: Option<kde::Installed>,
+    pub kde: kde::Installed,
     _subscriptions: [Subscription; 2],
 }
 
 impl Saved {
-    pub fn new(window: &mut Window, cx: &mut Context<Browser>) -> Self {
+    pub fn new(loaded: Loaded, window: &mut Window, cx: &mut Context<Browser>) -> Self {
         Saved {
-            settings: Settings::default(),
+            settings: loaded.settings,
             file: config_file(),
-            disk: Disk::Loading,
-            tagging: Tagging::Loading,
+            disk: match loaded.error {
+                Some(_) => Disk::Unreadable,
+                None => Disk::Idle,
+            },
+            tagging: Tagging::Idle,
             tag_queue: VecDeque::new(),
             tag_epoch: 0,
             tag_fallback_noticed: false,
             dirty: false,
-            lock: Arc::default(),
+            synced: Arc::new(Mutex::new(loaded.synced)),
             system_dark: system_is_dark(window.appearance()),
-            kde: None,
+            kde: loaded.kde,
             _subscriptions: [
                 cx.observe_window_appearance(window, |this, window, cx| {
                     this.saved.system_dark = system_is_dark(window.appearance());
@@ -106,9 +139,17 @@ impl Saved {
             ],
         }
     }
+
+    /// The listing options and sort that panes start with.
+    pub fn display(&self) -> Display {
+        Display {
+            listing: self.settings.listing,
+            sort: self.settings.sort,
+        }
+    }
 }
 
-/// Tags and pins follow items into the Trash, which keeps them for Put Back,
+/// Tags and pins follow items into the Trash, which keeps them for Put back,
 /// but tag locations and the sidebar leave those items out.
 fn is_trashed(path: &Path) -> bool {
     trash_spot(path) != TrashSpot::Outside
@@ -154,89 +195,61 @@ fn system_is_dark(appearance: WindowAppearance) -> bool {
 impl Browser {
     // ----- Loading and saving -----
 
-    /// Shows default favorites and the system theme, then reads the file
-    /// and the KDE color schemes.
-    pub(super) fn load_settings(&mut self, cx: &mut Context<Self>) {
-        for place in &self.favorites {
-            self.saved.settings.toggle_favorite(&place.path);
-        }
+    /// Applies the settings the window was given. An `error` says why the
+    /// file couldn't be read.
+    pub(super) fn start_settings(&mut self, error: Option<String>, cx: &mut Context<Self>) {
         self.apply_theme();
-        self.scan_schemes(cx);
-        let Some(file) = self.saved.file.clone() else {
-            self.saved.tagging = Tagging::Idle;
-            return;
-        };
-        cx.spawn(async move |this, cx| {
-            let (result, migration) = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut result = Settings::load(&file);
-                    let migration = result
-                        .as_mut()
-                        .ok()
-                        .and_then(Option::as_mut)
-                        .and_then(Settings::migrate_tags);
-                    (result, migration)
-                })
-                .await;
-            this.update(cx, |this, cx| this.settings_loaded(result, migration, cx))
-                .ok();
-        })
-        .detach();
+        scroll::set_plasma_lines(self.saved.kde.wheel_scroll_lines, cx);
+        if let Some(e) = error {
+            let text = format!("{e}. Changes to settings won't be saved.");
+            self.show_notice(text, true, cx);
+        }
+        if self.saved.settings.has_unmigrated_tags() {
+            self.migrate_tags(cx);
+        }
     }
 
-    fn settings_loaded(
-        &mut self,
-        result: Result<Option<Settings>, String>,
-        migration: Option<tags::Migration>,
-        cx: &mut Context<Self>,
-    ) {
-        let migrated = migration.is_some();
-        match result {
-            Ok(Some(settings)) => {
-                self.saved
-                    .settings
-                    .adopt_loaded_settings(settings, migrated);
-                self.saved.disk = Disk::Idle;
-            }
-            Ok(None) => self.saved.disk = Disk::Idle,
-            Err(e) => {
-                self.saved.disk = Disk::Unreadable;
-                let text = format!("{e}. Changes to settings won't be saved.");
-                self.show_notice(text, true, cx);
-            }
-        }
-        self.saved.tagging = Tagging::Idle;
-        if let Some(migration) = migration {
-            self.saved.tag_epoch += 1;
-            self.save_settings(cx);
-            if migration.fallback {
-                self.show_tag_fallback(cx);
-            }
-            if let Some(error) = migration.error {
-                self.show_notice(error, true, cx);
-            }
-        }
-        self.start_tag_change(cx);
-        self.apply_theme();
-        let display = self.saved_display();
-        for id in self.pane_ids() {
-            self.with_pane(id, |this| {
-                this.apply_display(display, cx);
-                if migrated || tagged::tag_at(&this.pane.dir).is_some() {
-                    this.reload(cx);
+    /// Moves tags from older settings onto their files.
+    fn migrate_tags(&mut self, cx: &mut Context<Self>) {
+        self.saved.tagging = Tagging::Running;
+        let mut settings = self.saved.settings.saved_part();
+        self.run(
+            move || {
+                let migration = settings.migrate_tags();
+                (settings, migration.unwrap_or_default())
+            },
+            |this, (settings, migration), cx| {
+                this.saved.tagging = Tagging::Idle;
+                this.saved.tag_epoch += 1;
+                this.saved.settings.adopt_migrated_tags(settings);
+                this.save_settings(cx);
+                if migration.fallback {
+                    this.show_tag_fallback(cx);
                 }
-            });
-        }
-        self.view_changed(cx);
+                if let Some(error) = migration.error {
+                    this.show_notice(error, true, cx);
+                }
+                this.start_tag_change(cx);
+                for id in this.pane_ids() {
+                    this.with_pane(id, |this| this.reload_folder(None, cx));
+                }
+            },
+            cx,
+        );
     }
 
-    /// Writes the settings on a worker, after any write in progress.
+    /// Writes the settings on a worker, after any write in progress and once
+    /// no slider is held.
     pub(super) fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let held = self.holds_slider();
         let saved = &mut self.saved;
         saved.settings.scrolling = scroll::settings(cx);
         match saved.disk {
-            Disk::Loading | Disk::Unreadable => return,
+            Disk::Unreadable => return,
+            _ if held => {
+                saved.dirty = true;
+                return;
+            }
             Disk::Writing => {
                 saved.dirty = true;
                 return;
@@ -247,14 +260,14 @@ impl Browser {
             return;
         };
         saved.disk = Disk::Writing;
-        let settings = saved.settings.clone();
-        let lock = saved.lock.clone();
+        let settings = saved.settings.saved_part();
+        let synced = saved.synced.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    settings.save(&file)
+                    let mut synced = synced.lock().unwrap_or_else(|e| e.into_inner());
+                    settings.save(&file, &mut synced)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -273,19 +286,19 @@ impl Browser {
 
     /// Writes changes not yet saved before the app exits.
     fn write_on_quit(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> {
-        let saved = &self.saved;
+        let saved = &mut self.saved;
         let pending = match saved.disk {
-            Disk::Loading | Disk::Unreadable => false,
+            Disk::Unreadable => false,
             Disk::Idle => saved.dirty,
             Disk::Writing => true,
         };
         let task = saved.file.clone().filter(|_| pending).map(|file| {
-            let mut settings = saved.settings.clone();
+            let mut settings = saved.settings.saved_part();
             settings.scrolling = scroll::settings(cx);
-            let lock = saved.lock.clone();
+            let synced = saved.synced.clone();
             cx.background_executor().spawn(async move {
-                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = settings.save(&file);
+                let mut synced = synced.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = settings.save(&file, &mut synced);
             })
         });
         async move {
@@ -370,15 +383,6 @@ impl Browser {
     }
 
     // ----- View options -----
-
-    /// The listing options and sort that panes start with.
-    pub(super) fn saved_display(&self) -> Display {
-        let s = &self.saved.settings;
-        Display {
-            listing: s.listing,
-            sort: s.sort,
-        }
-    }
 
     fn apply_display(&mut self, want: Display, cx: &mut Context<Self>) {
         let rescan = self.display.listing.show_hidden != want.listing.show_hidden
@@ -505,7 +509,7 @@ impl Browser {
 
     fn apply_theme(&mut self) {
         let s = &self.saved;
-        self.theme = theme::resolve(&s.settings.scheme, s.kde.as_ref(), s.system_dark);
+        self.theme = theme::resolve(&s.settings.scheme, &s.kde, s.system_dark);
     }
 
     /// Reads the KDE color schemes on a worker, then applies the chosen one.
@@ -514,7 +518,7 @@ impl Browser {
             let installed = cx.background_executor().spawn(async { kde::scan() }).await;
             this.update(cx, |this, cx| {
                 scroll::set_plasma_lines(installed.wheel_scroll_lines, cx);
-                this.saved.kde = Some(installed);
+                this.saved.kde = installed;
                 this.apply_theme();
                 cx.notify();
             })
@@ -534,13 +538,8 @@ impl Browser {
     /// choice goes back to following the system.
     pub(super) fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         let dark = !self.theme.dark;
-        let follow = dark
-            == theme::resolve(
-                &Scheme::System,
-                self.saved.kde.as_ref(),
-                self.saved.system_dark,
-            )
-            .dark;
+        let follow =
+            dark == theme::resolve(&Scheme::System, &self.saved.kde, self.saved.system_dark).dark;
         self.saved.settings.scheme = match (follow, dark) {
             (true, _) => Scheme::System,
             (false, true) => Scheme::Graphite,
@@ -789,7 +788,7 @@ mod tests {
         let trashed = trash_files().join("a.txt");
         let restored = PathBuf::from("/home/u/a (2).txt");
         let mut settings = Settings::default();
-        settings.toggle_tag(std::slice::from_ref(&original), Tag::Work);
+        settings.store_tags(original.clone(), [Tag::Work].into(), Default::default());
         settings.toggle_favorite(&original);
 
         settings.moved(&[(original.clone(), trashed.clone())]);

@@ -11,6 +11,7 @@ use crate::browse::settings::{
 };
 use crate::ui::app_actions::Source;
 use crate::ui::browser::Browser;
+use crate::ui::theme::kde;
 
 use super::controls;
 use super::controls::Choice;
@@ -152,15 +153,14 @@ pub(super) enum Control {
     Extension(String),
     /// A command's keys, by shortcut id.
     Shortcut(&'static str),
-    ResetShortcuts,
 }
 
 pub(super) enum Line {
     Heading(&'static str),
     Note(&'static str),
-    /// The Shortcuts filter.
-    Filter,
     Row(Row),
+    /// Color schemes, drawn as previews side by side.
+    Schemes(Vec<Row>),
 }
 
 /// A labelled control, with an optional line of detail under the label.
@@ -192,7 +192,7 @@ impl Browser {
                     Some("Dragging the edge of the places changes it too."),
                     Control::Slider(Slider::SidebarWidth),
                 ),
-                Line::Heading("Show in places"),
+                Line::Heading("Show"),
                 row("Drives", None, Control::Switch(Switch::Drives)),
                 row(
                     "Space on drives",
@@ -203,6 +203,7 @@ impl Browser {
                 row("Tags", None, Control::Switch(Switch::Tags)),
             ],
             Section::General => vec![
+                Line::Heading("Views"),
                 row("Default view", None, Control::DefaultView),
                 row(
                     "Remember view per folder",
@@ -213,12 +214,14 @@ impl Browser {
                     }),
                     Control::Switch(Switch::RememberViews),
                 ),
+                Line::Heading("Files"),
                 row("Folders first", None, Control::Switch(Switch::FoldersFirst)),
                 row(
                     "Show hidden files",
-                    Some("Ctrl+H"),
+                    None,
                     Control::Switch(Switch::ShowHidden),
                 ),
+                Line::Heading("Desks and tiles"),
                 row(
                     "Reopen desks from last time",
                     Some(
@@ -261,19 +264,14 @@ impl Browser {
                 ),
             ],
             Section::Menus => {
-                let mut lines = vec![
-                    Line::Note("Choose the commands the menus show."),
-                    Line::Heading("Files and folders"),
-                ];
+                let mut lines = vec![Line::Heading("Files and folders")];
                 lines.extend(choices(controls::ITEM_MENU));
                 lines.push(Line::Heading("Folder background"));
                 lines.extend(choices(controls::FOLDER_MENU));
                 lines
             }
             Section::Header => {
-                let mut lines = vec![Line::Note(
-                    "The tools beside each folder's name. Sort is always there, and the others fold away when a tile is narrow.",
-                )];
+                let mut lines = vec![Line::Note("In a narrow tile, the tools move into More.")];
                 lines.extend(choices(controls::TOOLBAR));
                 lines
             }
@@ -325,10 +323,22 @@ impl Browser {
         lines
     }
 
-    /// Icon size, then Lark's palettes, recent KDE schemes and every KDE scheme.
+    /// The window, then Lark's palettes, recent KDE schemes and every KDE
+    /// scheme.
     pub(super) fn appearance_lines(&self) -> Vec<Line> {
-        let scheme =
-            |label: SharedString, scheme: Scheme| row(label, None, Control::Scheme(scheme));
+        let scheme = |label: &str, scheme: Scheme| Row {
+            label: label.to_owned().into(),
+            detail: None,
+            control: Control::Scheme(scheme),
+        };
+        let kde = &self.saved.kde;
+        let installed = |s: &kde::KdeScheme| scheme(&s.name, Scheme::Kde(s.id.clone()));
+        let system = Row {
+            detail: Some(
+                "Plasma's colors on KDE, otherwise the desktop's light or dark setting.".into(),
+            ),
+            ..scheme("System", Scheme::System)
+        };
         let mut lines = vec![
             row(
                 "Translucent window",
@@ -337,18 +347,12 @@ impl Browser {
             ),
             row("Icon size", None, Control::Slider(Slider::IconSize)),
             Line::Heading("Color scheme"),
-            row(
-                "System",
-                Some("Plasma's colors on KDE, otherwise the desktop's light or dark setting."),
-                Control::Scheme(Scheme::System),
-            ),
-            scheme("Daylight".into(), Scheme::Daylight),
-            scheme("Graphite".into(), Scheme::Graphite),
+            Line::Schemes(vec![
+                system,
+                scheme("Daylight", Scheme::Daylight),
+                scheme("Graphite", Scheme::Graphite),
+            ]),
         ];
-        let Some(kde) = &self.saved.kde else {
-            lines.extend([Line::Heading("KDE"), Line::Note("Loading color schemes…")]);
-            return lines;
-        };
         let recent: Vec<_> = self
             .saved
             .settings
@@ -358,28 +362,20 @@ impl Browser {
             .collect();
         if !recent.is_empty() && kde.schemes.len() > 6 {
             lines.push(Line::Heading("Recent"));
-            lines.extend(
-                recent
-                    .into_iter()
-                    .map(|s| scheme(s.name.clone().into(), Scheme::Kde(s.id.clone()))),
-            );
+            lines.push(Line::Schemes(recent.into_iter().map(installed).collect()));
         }
         lines.push(Line::Heading("KDE"));
-        if kde.globals.is_some()
-            && (!kde.plasma || self.saved.settings.scheme == Scheme::KdeGlobals)
-        {
-            lines.push(scheme("Current KDE colors".into(), Scheme::KdeGlobals));
-        }
-        lines.extend(
-            kde.schemes
-                .iter()
-                .filter(|s| {
-                    kde.schemes.len() <= 6 || !self.saved.settings.recent_kde().contains(&s.id)
-                })
-                .map(|s| scheme(s.name.clone().into(), Scheme::Kde(s.id.clone()))),
-        );
+        let current = (kde.globals.is_some()
+            && (!kde.plasma || self.saved.settings.scheme == Scheme::KdeGlobals))
+            .then(|| scheme("Current KDE colors", Scheme::KdeGlobals));
+        let rest = kde.schemes.iter().filter(|s| {
+            kde.schemes.len() <= 6 || !self.saved.settings.recent_kde().contains(&s.id)
+        });
+        let schemes: Vec<_> = current.into_iter().chain(rest.map(installed)).collect();
         if kde.globals.is_none() && kde.schemes.is_empty() {
             lines.push(Line::Note("No KDE color schemes installed."));
+        } else if !schemes.is_empty() {
+            lines.push(Line::Schemes(schemes));
         }
         lines
     }
@@ -390,14 +386,46 @@ impl Browser {
         let controls: Vec<Control> = self
             .preference_lines(prefs.section)
             .into_iter()
-            .filter_map(|line| match line {
-                Line::Row(row) => Some(row.control),
-                _ => None,
+            .flat_map(|line| match line {
+                Line::Row(row) => vec![row.control],
+                Line::Schemes(rows) => rows.into_iter().map(|row| row.control).collect(),
+                _ => Vec::new(),
             })
             .collect();
         let row = prefs.row.min(controls.len().saturating_sub(1));
         Some((controls, row))
     }
+}
+
+/// The control above (`step` of -1) or below `at`, where `lines` holds rows
+/// of one control and previews `columns` to a row. Stops at the ends.
+pub(super) fn vertical(lines: &[Line], columns: usize, at: usize, step: isize) -> usize {
+    // Each visual row as the index of its first control and its length.
+    let mut rows: Vec<(usize, usize)> = Vec::new();
+    let mut next = 0;
+    for line in lines {
+        let count = match line {
+            Line::Row(_) => 1,
+            Line::Schemes(all) => all.len(),
+            _ => 0,
+        };
+        let end = next + count;
+        while next < end {
+            let len = columns.min(end - next);
+            rows.push((next, len));
+            next += len;
+        }
+    }
+    let Some(row) = rows.iter().position(|&(start, len)| at < start + len) else {
+        return at;
+    };
+    let column = at - rows[row].0;
+    let to = (row as isize + step).clamp(0, rows.len() as isize - 1) as usize;
+    if to == row {
+        return at;
+    }
+    let (start, len) = rows[to];
+    start + column.min(len - 1)
 }
 
 /// A switch row for each catalog entry.
@@ -408,6 +436,38 @@ fn choices(list: &'static [Choice]) -> impl Iterator<Item = Line> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn up_and_down_cross_rows_of_previews_by_column() {
+        let one = || row("a", None, Control::DefaultView);
+        let schemes = |n: usize| {
+            let scheme = |_| Row {
+                label: "s".into(),
+                detail: None,
+                control: Control::Scheme(Scheme::System),
+            };
+            Line::Schemes((0..n).map(scheme).collect())
+        };
+        // Controls 0 and 1, then previews 2..8 as 2 3 4 5 and 6 7, then 8.
+        let lines = [
+            one(),
+            one(),
+            Line::Heading("h"),
+            schemes(6),
+            Line::Note("n"),
+            one(),
+        ];
+        let go = |at, step| vertical(&lines, 4, at, step);
+        assert_eq!(go(0, 1), 1);
+        assert_eq!(go(1, 1), 2);
+        assert_eq!(go(3, 1), 7);
+        assert_eq!(go(5, 1), 7, "the shorter row's last preview");
+        assert_eq!(go(7, 1), 8);
+        assert_eq!(go(7, -1), 3);
+        assert_eq!(go(8, 1), 8);
+        assert_eq!(go(0, -1), 0);
+        assert_eq!((go(4, 1000), go(4, -1000)), (8, 0));
+    }
 
     #[test]
     fn switches_read_their_settings() {

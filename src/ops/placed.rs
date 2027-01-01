@@ -33,23 +33,20 @@ impl Placed {
         }
     }
 
-    /// Updates a fingerprint captured before a same-filesystem rename.
+    /// Updates a fingerprint captured before a same-filesystem rename. Keeps what was
+    /// read of the children, so a change to them since then fails `unchanged`.
     pub fn moved_to(&self, to: PathBuf) -> Self {
-        let mut moved = Self::new(self.from.clone(), to);
-        moved.before_rename = self.print.map(|p| p.root);
-        moved.print = moved.print.filter(|after| {
-            self.print.is_some_and(|before| {
-                before
-                    == Fingerprint {
-                        root: TreeStamp {
-                            ctime: before.root.ctime,
-                            ..after.root
-                        },
-                        children: after.children,
-                    }
-            })
-        });
-        moved
+        let root = fs::symlink_metadata(&to).ok().map(|m| TreeStamp::of(&m));
+        Self {
+            from: self.from.clone(),
+            to,
+            print: self
+                .print
+                .zip(root)
+                .filter(|(before, root)| before.root.same_after_rename(*root))
+                .map(|(before, root)| Fingerprint { root, ..before }),
+            before_rename: self.print.map(|p| p.root),
+        }
     }
 
     pub(super) fn matches(&self, meta: &fs::Metadata) -> bool {
@@ -60,8 +57,13 @@ impl Placed {
     /// True if nothing in the tree at `to` changed since it was placed.
     /// Blocking: walks the whole tree.
     pub fn unchanged(&self) -> bool {
-        fs::symlink_metadata(&self.to)
-            .is_ok_and(|meta| self.matches(&meta) && fingerprint(&self.to, &meta) == self.print)
+        self.unchanged_at(&self.to)
+    }
+
+    /// `unchanged`, reached by another path.
+    pub fn unchanged_at(&self, path: &Path) -> bool {
+        fs::symlink_metadata(path)
+            .is_ok_and(|meta| self.matches(&meta) && fingerprint(path, &meta) == self.print)
     }
 }
 
@@ -126,6 +128,14 @@ impl TreeStamp {
             len: meta.len(),
             mtime: (meta.mtime(), meta.mtime_nsec()),
             ctime: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+
+    /// Whether `after` is the same item, unchanged but for the ctime a rename sets.
+    pub(super) fn same_after_rename(self, after: Self) -> bool {
+        self == Self {
+            ctime: self.ctime,
+            ..after
         }
     }
 }

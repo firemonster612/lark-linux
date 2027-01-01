@@ -1,10 +1,12 @@
 //! The keyboard in an open menu: moving the highlight and choosing.
 
+use std::ops::Range;
+
 use gpui::{Context, Window};
 
-use super::{stops, tile_range, Browser, Row, Run};
+use super::{stops, Browser, Row, Run};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum Step {
     Up,
     Down,
@@ -14,54 +16,68 @@ pub(super) enum Step {
     Previous,
 }
 
+/// The stops that share a row with `stop`, when it has company there: tiles,
+/// tags and choices.
+pub(super) fn neighbors(rows: &[Row], stop: usize) -> Option<Range<usize>> {
+    let mut start = 0;
+    for row in rows {
+        let end = start + row.stops().len();
+        if (start..end).contains(&stop) {
+            return (end - start > 1).then_some(start..end);
+        }
+        start = end;
+    }
+    None
+}
+
+/// The enabled stop `step` leads to from `at`, around the ends. Up and Down
+/// leave a row of several stops and enter one at its first.
+fn next_stop(rows: &[Row], at: Option<usize>, step: Step) -> Option<usize> {
+    let enabled: Vec<usize> = stops(rows)
+        .enumerate()
+        .filter(|(_, s)| s.enabled)
+        .map(|(i, _)| i)
+        .collect();
+    let (&first, &last) = (enabled.first()?, enabled.last()?);
+    let at = at.filter(|at| enabled.contains(at));
+    let row = at.and_then(|at| neighbors(rows, at));
+    let after = |at: usize| enabled.iter().copied().find(|&i| i > at).unwrap_or(first);
+    let before = |at: usize| enabled.iter().copied().rfind(|&i| i < at).unwrap_or(last);
+    let next = match (step, at) {
+        (Step::First, _) | (Step::Next | Step::Down, None) => first,
+        (Step::Last, _) | (Step::Previous | Step::Up, None) => last,
+        (Step::Next, Some(at)) => after(at),
+        (Step::Previous, Some(at)) => before(at),
+        (Step::Down, Some(at)) => after(row.map_or(at, |row| row.end - 1)),
+        (Step::Up, Some(at)) => before(row.map_or(at, |row| row.start)),
+    };
+    let entered = neighbors(rows, next).filter(|_| matches!(step, Step::Up | Step::Down));
+    Some(entered.map_or(next, |row| {
+        enabled
+            .iter()
+            .copied()
+            .find(|i| row.contains(i))
+            .unwrap_or(next)
+    }))
+}
+
 impl Browser {
     pub(super) fn menu_stops(&mut self) -> Option<(Vec<Row>, Option<usize>)> {
         let menu = self.menu.as_ref()?;
-        let (kind, id, highlight) = (menu.kind.clone(), menu.pane_id, menu.highlight);
+        let (kind, id) = (menu.kind.clone(), menu.pane_id);
         let rows = self.with_pane(id, |this| this.menu_rows(&kind))?;
-        Some((rows, highlight))
+        let menu = self.menu.as_mut()?;
+        menu.steady
+            .follow(&rows, &mut menu.highlight, &mut menu.anchor, &menu.scroll);
+        Some((rows, menu.highlight))
     }
 
     pub(super) fn move_highlight(&mut self, step: Step, cx: &mut Context<Self>) {
         let Some((rows, at)) = self.keyboard_rows() else {
             return;
         };
-        let enabled: Vec<usize> = stops(&rows)
-            .enumerate()
-            .filter(|(_, s)| s.enabled)
-            .map(|(i, _)| i)
-            .collect();
-        let (Some(&first), Some(&last)) = (enabled.first(), enabled.last()) else {
+        let Some(next) = next_stop(&rows, at, step) else {
             return;
-        };
-        let vertical = matches!(step, Step::Up | Step::Down);
-        let step = match step {
-            Step::Up => Step::Previous,
-            Step::Down => Step::Next,
-            step => step,
-        };
-        let at = if vertical {
-            at.zip(tile_range(&rows))
-                .filter(|(at, tiles)| tiles.contains(at))
-                .and_then(|(_, tiles)| {
-                    if matches!(step, Step::Next) {
-                        enabled.iter().rfind(|i| tiles.contains(i))
-                    } else {
-                        enabled.iter().find(|i| tiles.contains(i))
-                    }
-                })
-                .copied()
-                .or(at)
-        } else {
-            at
-        };
-        let at_ix = at.and_then(|at| enabled.iter().position(|&i| i == at));
-        let next = match (step, at_ix) {
-            (Step::First, _) | (Step::Next, None) => first,
-            (Step::Last, _) | (Step::Previous, None) => last,
-            (Step::Next, Some(i)) => enabled[(i + 1) % enabled.len()],
-            (Step::Previous, Some(i)) => enabled[(i + enabled.len() - 1) % enabled.len()],
-            (Step::Up | Step::Down, _) => unreachable!(),
         };
         self.highlight_stop(&rows, next);
         cx.notify();
@@ -73,6 +89,7 @@ impl Browser {
             return;
         };
         menu.hover_task = None;
+        menu.by_keys = true;
         let scroll = if let Some(sub) = &mut menu.submenu {
             sub.highlight = Some(stop);
             &sub.scroll
@@ -124,5 +141,56 @@ impl Browser {
             run(self, window, cx);
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use super::super::{Look, Stop};
+    use super::*;
+
+    fn stop(label: &'static str, enabled: bool) -> Stop {
+        Stop {
+            look: Look::Choice { label, on: false },
+            enabled,
+            keep_open: false,
+            run: Rc::new(|_, _, _| {}),
+        }
+    }
+
+    #[test]
+    fn up_and_down_cross_rows_and_left_and_right_cross_what_is_in_them() {
+        // 0 to 2 are tiles, 3 is a row, 4 to 6 are tags and 7 is a row.
+        let rows = [
+            Row::Tiles(vec![
+                stop("Cut", false),
+                stop("Copy", true),
+                stop("Trash", true),
+            ]),
+            Row::Separator,
+            Row::Stop(stop("Open", true)),
+            Row::Group(
+                "tag",
+                "Tags",
+                vec![stop("Red", true), stop("Green", true), stop("Blue", true)],
+            ),
+            Row::Stop(stop("Properties", true)),
+        ];
+        let go = |at, step| next_stop(&rows, at, step);
+        assert_eq!(go(None, Step::Down), Some(1), "the first tile is disabled");
+        assert_eq!(go(Some(1), Step::Down), Some(3));
+        assert_eq!(go(Some(3), Step::Down), Some(4));
+        assert_eq!(go(Some(5), Step::Down), Some(7));
+        assert_eq!(go(Some(7), Step::Up), Some(4));
+        assert_eq!(go(Some(6), Step::Up), Some(3));
+        assert_eq!(go(Some(3), Step::Up), Some(1));
+        assert_eq!(go(Some(1), Step::Up), Some(7));
+        assert_eq!(go(Some(7), Step::Down), Some(1));
+        assert_eq!(go(Some(4), Step::Next), Some(5));
+        assert_eq!(go(Some(3), Step::Last), Some(7));
+        assert_eq!(neighbors(&rows, 5), Some(4..7));
+        assert_eq!(neighbors(&rows, 3), None);
     }
 }

@@ -2,14 +2,14 @@
 
 use std::path::PathBuf;
 
-use gpui::{
-    div, prelude::*, px, ClipboardItem, Context, KeyDownEvent, MouseButton, MouseDownEvent,
-};
+use gpui::{div, prelude::*, px, Context, Window};
 use lark::archive::{self, Format};
 
-use super::{file_name, Browser, Parts};
-use crate::ui::text_field::{FieldKey, TextField};
+use super::{ArchiveDialog, Browser};
+use crate::browse::format;
+use crate::ui::text_field::TextField;
 use crate::ui::widgets::controls as ui;
+use crate::ui::widgets::dialog::{self, text_box, Modal, Sheet, TextBox};
 
 pub(super) struct Compress {
     sources: Vec<PathBuf>,
@@ -52,7 +52,7 @@ impl Compress {
 }
 
 impl Browser {
-    fn submit_compress(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn submit_compress(&mut self, cx: &mut Context<Self>) {
         let Some(c) = self.compress_form() else {
             return;
         };
@@ -64,7 +64,7 @@ impl Browser {
             }
         };
         let (sources, format, folder) = (c.sources.clone(), c.format, c.dir.clone());
-        let name = file_name(&dest);
+        let name = format::file_name(&dest);
         self.start_archive_job(
             format!("Compressing to {name}"),
             move |progress| archive::compress(&sources, &dest, format, progress).map(|()| dest),
@@ -84,109 +84,56 @@ impl Browser {
         }
     }
 
-    pub(super) fn compress_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let Some(c) = self.compress_form() else {
-            return;
-        };
-        if event.keystroke.key == "tab" {
-            // Tab steps through the formats; the name is the only field.
-            let step = if event.keystroke.modifiers.shift {
-                2
-            } else {
-                1
-            };
-            let at = Format::ALL.iter().position(|&f| f == c.format).unwrap_or(0);
-            let next = Format::ALL[(at + step) % Format::ALL.len()];
-            return self.set_compress_format(next, cx);
-        }
-        let before = c.name.text().to_string();
-        let paste = || cx.read_from_clipboard().and_then(|item| item.text());
-        let result = c.name.key(&event.keystroke, paste);
-        if c.name.text() != before {
-            c.error = None;
-        }
-        match result {
-            FieldKey::Changed => cx.notify(),
-            FieldKey::Copied(text) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                cx.notify();
-            }
-            FieldKey::Submit => self.submit_compress(cx),
-            FieldKey::Cancel => self.close_archive(cx),
-            FieldKey::Ignored => {}
-        }
-    }
-
-    pub(super) fn compress_parts(
+    pub(super) fn compress_sheet(
         &self,
         c: &Compress,
-        focused: bool,
+        modal: &Modal,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Parts {
+    ) -> Sheet {
         let t = &self.theme;
-        let field = ui::input("archive-name", focused, false, t)
-            .flex_1()
-            .child(c.name.render(t, focused, "Archive", cx, |this: &mut Self| {
-                this.compress_form().map(|c| &mut c.name)
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    let Some(dialog) = this.archive.as_ref() else {
-                        return;
-                    };
-                    let focus = dialog.modal.focus.clone();
-                    if let Some(c) = this.compress_form() {
-                        let (x, shift) = (event.position.x, event.modifiers.shift);
-                        c.name.mouse_down(x, event.click_count, shift);
-                    }
-                    window.focus(&focus);
-                    cx.notify();
-                }),
-            );
-        let name_row = div().flex().items_center().gap(px(8.)).child(field).child(
-            div()
-                .flex_none()
-                .text_color(t.fg2)
-                .child(format!(".{}", c.format.extension())),
-        );
-        let formats = ui::segments(t).children(Format::ALL.map(|format| {
-            ui::segment(format.label(), format.label(), c.format == format, t)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_compress_format(format, cx)))
-        }));
-        let body = div()
+        let look = TextBox {
+            placeholder: "Archive",
+            invalid: c.error.is_some(),
+            ..TextBox::default()
+        };
+        let name = div()
             .flex()
-            .flex_col()
-            .child(ui::field_label("Name", t))
-            .child(name_row)
-            .child(ui::field_label("Format", t).pt(px(16.)))
-            .child(div().flex().child(formats));
-
+            .items_center()
+            .gap(px(8.))
+            .child(text_box::<ArchiveDialog>(0, &c.name, look, modal, window, cx, t).flex_1())
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(t.fg2)
+                    .child(format!(".{}", c.format.extension())),
+            );
+        let formats = ui::segments(
+            "archive-format",
+            Format::ALL.map(|format| (format, format.label())),
+            c.format,
+            cx.listener(|this, format: &Format, _, cx| this.set_compress_format(*format, cx)),
+            t,
+        );
         let items = match c.sources.len() {
-            1 => file_name(&c.sources[0]),
+            1 => format::file_name(&c.sources[0]),
             n => format!("{n} items"),
         };
-        let can_submit = !c.name.text().trim().is_empty();
-        Parts {
-            title: format!("Compress {items}"),
-            body: vec![body.into_any_element()],
-            status: c
-                .error
-                .clone()
-                .unwrap_or_else(|| format!("Saves in {}", file_name(&c.dir)))
-                .into(),
-            status_error: c.error.is_some(),
-            buttons: vec![
+        let named = !c.name.text().trim().is_empty();
+        let sheet = Sheet::new(dialog::title(format!("Compress {items}"), t))
+            .row(ui::row("Name", name, t))
+            .rows(c.error.clone().map(|e| ui::under(ui::failure(e, t))))
+            .row(ui::row("Format", div().flex().child(formats), t));
+        sheet
+            .status(format!("Saves in {}", format::file_name(&c.dir)), false, t)
+            .buttons([
                 ui::button("archive-cancel", "Cancel", false, true, t)
-                    .on_click(cx.listener(|this, _, _, cx| this.close_archive(cx)))
-                    .into_any_element(),
-                ui::button("archive-compress", "Compress", true, can_submit, t)
-                    .when(can_submit, |d| {
+                    .on_click(cx.listener(|this, _, _, cx| this.close_archive(cx))),
+                ui::button("archive-compress", "Compress", true, named, t)
+                    .why("Enter a name for the archive", t)
+                    .when(named, |d| {
                         d.on_click(cx.listener(|this, _, _, cx| this.submit_compress(cx)))
-                    })
-                    .into_any_element(),
-            ],
-        }
+                    }),
+            ])
     }
 }

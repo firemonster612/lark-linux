@@ -1,43 +1,31 @@
 //! Settings' Shortcuts section: every command with its keys, under a field
 //! that filters them by name or key. A click on a command, or Enter on it,
 //! records the next key combination. Keys another command has are named
-//! first, and pressing them again moves them over. Escape cancels.
+//! first, and pressing them again moves them over. Escape cancels. The
+//! filter is the dialog's text box, so Enter in it records the first match.
 
 use std::collections::BTreeMap;
 
-use gpui::{
-    div, prelude::*, px, AnyElement, App, ClipboardItem, Context, FocusHandle, KeyDownEvent,
-    SharedString, Window,
-};
+use gpui::{div, prelude::*, px, AnyElement, Context, KeyDownEvent, SharedString, Window};
 
 use super::super::browser::Browser;
 use super::super::keymap::{self, Area};
-use super::super::text_field::{FieldKey, TextField};
+use super::super::text_field::TextField;
 use super::super::widgets::controls as ui;
-use super::sections::{row, Control, Line, Row};
+use super::super::widgets::dialog::{text_box, Dialog, TextBox};
+use super::sections::{Control, Line, Row};
+use super::Preferences;
 
 /// Shortcut editing while Settings is open.
+#[derive(Default)]
 pub(super) struct ShortcutEditor {
-    filter: TextField,
-    pub(super) filter_focus: FocusHandle,
+    pub(super) filter: TextField,
     /// The command whose keys the next key combination sets.
     pub(super) recording: Option<&'static str>,
     /// Keys pressed while recording that another command has: the keys and
     /// that command.
     clash: Option<(String, &'static str)>,
     reset: Option<Vec<(String, &'static str)>>,
-}
-
-impl ShortcutEditor {
-    pub(super) fn new(cx: &mut App) -> Self {
-        ShortcutEditor {
-            filter: TextField::default(),
-            filter_focus: cx.focus_handle(),
-            recording: None,
-            clash: None,
-            reset: None,
-        }
-    }
 }
 
 /// Whether `query`, already lowercase, is in the command's name or keys.
@@ -77,22 +65,14 @@ impl Browser {
         self.preferences.as_mut().map(|p| &mut p.shortcuts)
     }
 
-    /// The filter, Reset all, then each area's commands that match.
+    /// Each area's commands that match the filter.
     pub(super) fn shortcut_lines(&self) -> Vec<Line> {
         let Some(editor) = self.editor() else {
             return Vec::new();
         };
         let changes = self.saved.settings.shortcuts();
         let query = editor.filter.text().to_lowercase();
-        let mut lines = vec![
-            Line::Filter,
-            row(
-                "Reset all shortcuts",
-                Some("Gives every command its keys from when Lark was installed."),
-                Control::ResetShortcuts,
-            ),
-        ];
-        let before = lines.len();
+        let mut lines = Vec::new();
         let commands = keymap::commands();
         for area in Area::ALL {
             let rows: Vec<Line> = commands
@@ -112,7 +92,7 @@ impl Browser {
                 lines.extend(rows);
             }
         }
-        if lines.len() == before {
+        if lines.is_empty() {
             lines.push(Line::Note("No command or keys match."));
         }
         lines
@@ -140,66 +120,31 @@ impl Browser {
         Some(text.into())
     }
 
-    /// The filter's text box.
+    /// The filter and Reset all, above the list.
     pub(super) fn render_shortcut_filter(
         &self,
-        window: &Window,
+        prefs: &Preferences,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(editor) = self.editor() else {
-            return div().into_any_element();
-        };
+    ) -> impl IntoElement {
         let t = &self.theme;
-        let focused = editor.filter_focus.is_focused(window);
-        let focus = editor.filter_focus.clone();
-        ui::input("shortcut-filter", focused, false, t)
-            .key_context("TextInput")
-            .track_focus(&editor.filter_focus)
-            .flex_none()
-            .mb(px(6.))
-            .on_click(move |_, window, _| window.focus(&focus))
-            .on_key_down(cx.listener(Self::filter_key))
-            .child(
-                editor
-                    .filter
-                    .render(
-                        t,
-                        focused,
-                        "Filter by name or keys",
-                        cx,
-                        |this: &mut Browser| {
-                            this.preferences.as_mut().map(|p| &mut p.shortcuts.filter)
-                        },
-                    )
-                    .flex_1(),
-            )
-            .into_any_element()
-    }
-
-    fn filter_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor().is_none_or(|e| e.recording.is_some()) {
-            return;
-        }
-        cx.stop_propagation();
-        let paste = || cx.read_from_clipboard().and_then(|c| c.text());
-        let Some(editor) = self.editor_mut() else {
-            return;
+        let look = TextBox {
+            placeholder: "Filter by name or keys",
+            ..TextBox::default()
         };
-        let before = editor.filter.text().to_owned();
-        let result = editor.filter.key(&e.keystroke, paste);
-        let changed = editor.filter.text() != before;
-        match result {
-            FieldKey::Submit => self.record_highlighted(),
-            FieldKey::Cancel => self.leave_filter_or_close(window, cx),
-            FieldKey::Copied(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-            FieldKey::Changed | FieldKey::Ignored => {}
-        }
-        if changed {
-            if let Some(prefs) = &mut self.preferences {
-                prefs.row = 0;
-            }
-        }
-        cx.notify();
+        let filter = &prefs.shortcuts.filter;
+        let changed = !self.saved.settings.shortcuts().is_empty();
+        div()
+            .flex()
+            .gap(px(8.))
+            .child(text_box::<Preferences>(0, filter, look, &prefs.modal, window, cx, t).flex_1())
+            .child(
+                ui::button("reset-all-shortcuts", "Reset all", false, changed, t)
+                    .why("Every command has its default keys", t)
+                    .when(changed, |d| {
+                        d.on_click(cx.listener(|this, _, _, cx| this.reset_all_shortcuts(cx)))
+                    }),
+            )
     }
 
     /// Escape in the filter clears it first.
@@ -207,9 +152,9 @@ impl Browser {
         let Some(prefs) = &mut self.preferences else {
             return;
         };
-        let editor = &mut prefs.shortcuts;
-        if editor.filter_focus.is_focused(window) && !editor.filter.text().is_empty() {
-            editor.filter = TextField::default();
+        let filter = &mut prefs.shortcuts.filter;
+        if prefs.modal.first().is_focused(window) && !filter.text().is_empty() {
+            *filter = TextField::default();
             prefs.row = 0;
             cx.notify();
         } else {
@@ -218,7 +163,7 @@ impl Browser {
     }
 
     /// Starts recording keys for the highlighted command.
-    fn record_highlighted(&mut self) {
+    pub(super) fn record_highlighted(&mut self) {
         if let Some((controls, row)) = self.preference_controls() {
             if let Some(Control::Shortcut(id)) = controls.get(row) {
                 self.record_shortcut(id);
@@ -227,7 +172,10 @@ impl Browser {
     }
 
     pub(super) fn record_shortcut(&mut self, id: &'static str) {
-        if let Some(editor) = self.editor_mut() {
+        if let Some(prefs) = &mut self.preferences {
+            // Off the filter, which would type the keys.
+            prefs.modal.focus_sheet();
+            let editor = &mut prefs.shortcuts;
             editor.recording = Some(id);
             editor.reset = None;
             editor.clash = None;
@@ -248,9 +196,12 @@ impl Browser {
         let Some(id) = editor.recording else {
             let m = e.keystroke.modifiers;
             let typed = e.keystroke.key_char.is_some() && !m.control && !m.alt && !m.platform;
-            if typed && !editor.filter_focus.is_focused(window) {
-                window.focus(&editor.filter_focus.clone());
-                self.filter_key(e, window, cx);
+            if let Some(prefs) = self.preferences.as_mut().filter(|_| typed) {
+                window.focus(&prefs.modal.first());
+                prefs.shortcuts.filter.key(&e.keystroke, || None);
+                Preferences::edited(self, 0, cx);
+                cx.stop_propagation();
+                cx.notify();
             }
             return;
         };
@@ -313,8 +264,8 @@ impl Browser {
         let changes = self.saved.settings.shortcuts();
         let defaults = keymap::defaults(id);
         if let Some(clash) = reset_clash(id, &defaults, changes, &accepted) {
+            self.record_shortcut(id);
             if let Some(editor) = self.editor_mut() {
-                editor.recording = Some(id);
                 editor.clash = Some(clash);
                 editor.reset = Some(accepted);
             }
@@ -356,72 +307,62 @@ impl Browser {
         cx.notify();
     }
 
-    /// A command's keys on a chip, ringed while recording, and Reset when
-    /// the user changed them.
-    pub(super) fn render_shortcut(&self, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
+    /// A command's keys as keycaps, or the box that takes new ones, and
+    /// Reset when the user changed them. Only the highlighted row's Reset,
+    /// `lit`, is a tab stop.
+    pub(super) fn render_shortcut(
+        &self,
+        id: &'static str,
+        lit: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = &self.theme;
         let changes = self.saved.settings.shortcuts();
-        let recording = self.editor().is_some_and(|e| e.recording == Some(id));
         let keys = keymap::keys_of(id, changes);
-        let text = if recording {
-            "…".to_owned()
+        let shown = if self.editor().is_some_and(|e| e.recording == Some(id)) {
+            div()
+                .px(px(8.))
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .rounded(px(4.))
+                .shadow(vec![ui::ring(t)])
+                .bg(t.window_bg)
+                .text_size(px(12.5))
+                .text_color(t.fg2)
+                .child("Press keys…")
         } else if keys.is_empty() {
-            "None".to_owned()
+            div().text_size(px(12.5)).text_color(t.fg2).child("None")
         } else {
-            keymap::display_all(&keys)
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .children(keys.iter().enumerate().flat_map(|(i, keys)| {
+                    let or =
+                        (i > 0).then(|| div().text_size(px(12.)).text_color(t.fg2).child("or"));
+                    or.into_iter()
+                        .chain([ui::keycaps(&keymap::display(keys), t)])
+                }))
         };
-        let chip = div()
-            .flex()
-            .items_center()
-            .h(px(26.))
-            .px(px(8.))
-            .rounded(px(5.))
-            .bg(t.hover)
-            .border_2()
-            .border_color(if recording {
-                t.accent
-            } else {
-                gpui::transparent_black()
-            })
-            .text_size(px(12.5))
-            .text_color(if keys.is_empty() { t.fg2 } else { t.fg })
-            .whitespace_nowrap()
-            .child(text);
         let reset = changes.contains_key(id).then(|| {
-            ui::button(
-                SharedString::from(format!("reset-{id}")),
-                "Reset",
-                false,
-                true,
-                t,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.finish_shortcut_reset(id, Vec::new(), cx);
-            }))
+            let name = SharedString::from(format!("reset-{id}"));
+            ui::button(name, "Reset", false, true, t)
+                .h(px(28.))
+                .when(!lit, |d| d.without_stop())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.finish_shortcut_reset(id, Vec::new(), cx);
+                }))
         });
         div()
             .flex()
+            .flex_none()
             .items_center()
-            .gap(px(8.))
+            .gap(px(12.))
             .children(reset)
-            .child(chip)
+            .child(shown)
             .into_any_element()
-    }
-
-    pub(super) fn render_reset_all(&self, cx: &mut Context<Self>) -> AnyElement {
-        let any = !self.saved.settings.shortcuts().is_empty();
-        let button = ui::button("reset-all-shortcuts", "Reset all", false, any, &self.theme);
-        if any {
-            button
-                .on_click(cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.reset_all_shortcuts(cx);
-                }))
-                .into_any_element()
-        } else {
-            button.into_any_element()
-        }
     }
 }
 

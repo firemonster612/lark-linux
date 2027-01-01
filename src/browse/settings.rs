@@ -2,10 +2,10 @@
 //! scheme and recent KDE schemes, pinned favorites and colored tags. Paths are saved as text when they are UTF-8 and as bytes otherwise,
 //! so every path survives a save.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::ops::RangeInclusive;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -14,11 +14,13 @@ use serde::{Deserialize, Serialize};
 
 use super::list_columns::ColumnLayout;
 use super::search::{Criteria, SavedSearch};
-use super::view::{ListingOptions, Sort, SortKey, View};
+use super::shared_file::{lock_at, replace_json};
+use super::view::{ListingOptions, Sort, View};
 
 pub use super::tags::Tag;
 use super::tags::{self, Overrides, Stored, TagFallback, TagIndex};
 
+mod merge;
 mod tag_state;
 
 /// The color scheme the window uses.
@@ -91,6 +93,20 @@ impl Scrolling {
     }
 }
 
+/// The settings as a window last read or wrote them, by key. Saving writes only
+/// what differs, so windows keep each other's changes.
+#[derive(Clone, Default)]
+pub struct Synced(serde_json::Map<String, serde_json::Value>);
+
+impl Synced {
+    pub fn of(settings: &Settings) -> Self {
+        match serde_json::to_value(Disk::from(settings)) {
+            Ok(serde_json::Value::Object(keys)) => Synced(keys),
+            other => unreachable!("settings serialize as an object, not {other:?}"),
+        }
+    }
+}
+
 /// How many KDE schemes the picker remembers.
 const RECENT_KDE: usize = 5;
 
@@ -106,7 +122,7 @@ pub struct Settings {
     tags: TagIndex,
     tag_fallback: TagFallback,
     pending_tags: Option<BTreeSet<PathBuf>>,
-    observed_tags: BTreeMap<PathBuf, tags::Seen>,
+    observed_tags: HashMap<PathBuf, tags::Seen>,
     /// The view of every folder, or with `remember_views` of folders that
     /// have none saved.
     pub default_view: View,
@@ -155,7 +171,7 @@ impl Default for Settings {
             tags: BTreeMap::new(),
             tag_fallback: BTreeMap::new(),
             pending_tags: Some(BTreeSet::new()),
-            observed_tags: BTreeMap::new(),
+            observed_tags: HashMap::new(),
             default_view: View::Icons,
             remember_views: false,
             listing: ListingOptions::default(),
@@ -193,26 +209,30 @@ impl Settings {
         Ok(Some(disk.into()))
     }
 
-    /// Replaces `file` atomically. Refuses while the current file cannot be
-    /// read, so a damaged config waits for the user instead of being lost.
-    pub fn save(&self, file: &Path) -> Result<(), String> {
-        Self::load(file).map_err(|e| format!("{e}. Leaving it unchanged."))?;
-        let mut tmp = file.as_os_str().to_owned();
-        tmp.push(format!(".tmp-{}", std::process::id()));
-        let tmp = PathBuf::from(tmp);
-        let write = || -> io::Result<()> {
-            let dir = file.parent().unwrap_or(Path::new("."));
-            fs::create_dir_all(dir)?;
-            let mut out = fs::File::create(&tmp)?;
-            out.write_all(&serde_json::to_vec_pretty(&Disk::from(self))?)?;
-            out.sync_all()?;
-            fs::rename(&tmp, file)?;
-            fs::File::open(dir)?.sync_all()
+    /// Writes what changed since `synced` into `file` as it stands, and brings
+    /// `synced` up to date. Refuses while the current file cannot be read, so a
+    /// damaged config waits for the user instead of being lost.
+    pub fn save(&self, file: &Path, synced: &mut Synced) -> Result<(), String> {
+        let failed = |e: io::Error| format!("Cannot save {}: {e}", file.display());
+        let _lock = lock_at(&file.with_extension("lock")).map_err(failed)?;
+        let on_disk = Self::load(file).map_err(|e| format!("{e}. Leaving it unchanged."))?;
+        let mine = Synced::of(self);
+        let merged = match on_disk {
+            Some(on_disk) => merge::merge(&synced.0, &mine.0, &Synced::of(&on_disk).0),
+            None => mine.0.clone(),
         };
-        write().map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("Cannot save {}: {e}", file.display())
-        })
+        replace_json(file, &merged).map_err(failed)?;
+        *synced = mine;
+        Ok(())
+    }
+
+    /// A copy of what `save` writes, without the tags seen on each path listed
+    /// this session.
+    pub fn saved_part(&mut self) -> Self {
+        let observed = std::mem::take(&mut self.observed_tags);
+        let copy = self.clone();
+        self.observed_tags = observed;
+        copy
     }
 
     pub fn view(&self, folder: &Path) -> View {
@@ -371,31 +391,20 @@ impl Settings {
         self.tags(path).any(|current| current == tag)
     }
 
-    #[cfg(test)]
-    pub fn toggle_tag(&mut self, paths: &[PathBuf], tag: Tag) -> bool {
-        let add = !paths.iter().all(|p| self.has_tag(p, tag));
-        for path in paths {
-            let mut tags = self.tags(path).collect::<BTreeSet<_>>();
-            if add {
-                tags.insert(tag);
-            } else {
-                tags.remove(&tag);
-            }
-            self.store_tags(path.clone(), tags, Overrides::default());
-        }
-        add
+    pub fn has_unmigrated_tags(&self) -> bool {
+        self.pending_tags.as_ref().is_none_or(|p| !p.is_empty())
     }
 
-    pub fn adopt_loaded_settings(&mut self, mut loaded: Self, migrated: bool) {
-        loaded.observed_tags = std::mem::take(&mut self.observed_tags);
-        if migrated {
-            for path in loaded.tags.keys() {
-                if let Some(seen) = loaded.observed_tags.get_mut(path) {
-                    seen.colors = None;
-                }
+    /// Takes the tags of `migrated`, a copy whose tags were migrated on a worker.
+    pub fn adopt_migrated_tags(&mut self, migrated: Self) {
+        for path in migrated.tags.keys() {
+            if let Some(seen) = self.observed_tags.get_mut(path) {
+                seen.colors = None;
             }
         }
-        *self = loaded;
+        self.tags = migrated.tags;
+        self.tag_fallback = migrated.tag_fallback;
+        self.pending_tags = migrated.pending_tags;
     }
 
     pub fn tag_selection(&self, paths: impl IntoIterator<Item = PathBuf>) -> tags::Selection {
@@ -436,13 +445,16 @@ impl Settings {
     /// along everything saved for paths inside them. All pairs apply at once
     /// to the paths as they were, so a swap keeps both items' settings.
     pub fn moved(&mut self, moves: &[(PathBuf, PathBuf)]) {
+        let moves: HashMap<&Path, &Path> = moves
+            .iter()
+            .map(|(from, to)| (from.as_path(), to.as_path()))
+            .collect();
         let remap = |path: &Path| {
-            let (_, to, rest) = moves
-                .iter()
-                .filter_map(|(from, to)| Some((from, to, path.strip_prefix(from).ok()?)))
-                .max_by_key(|(from, ..)| from.as_os_str().len())?;
+            // The nearest moved ancestor wins.
+            let (from, to) = path.ancestors().find_map(|dir| moves.get_key_value(dir))?;
+            let rest = path.strip_prefix(from).ok()?;
             Some(if rest.as_os_str().is_empty() {
-                to.clone()
+                to.to_path_buf()
             } else {
                 to.join(rest)
             })
@@ -473,7 +485,8 @@ impl Settings {
     }
 
     pub fn deleted(&mut self, paths: &[&Path]) {
-        let keep = |path: &Path| !paths.iter().any(|root| path.starts_with(root));
+        let gone: HashSet<&Path> = paths.iter().copied().collect();
+        let keep = |path: &Path| !path.ancestors().any(|dir| gone.contains(dir));
         self.views.retain(|path, _| keep(path));
         self.folder_columns.retain(|path, _| keep(path));
         self.tags.retain(|path, _| keep(path));
@@ -490,10 +503,11 @@ impl Settings {
         &self.searches
     }
 
-    /// Adds `search`, or replaces the saved search with the same label.
-    pub fn save_search(&mut self, search: SavedSearch) {
-        match self.searches.iter_mut().find(|s| s.label == search.label) {
-            Some(old) => *old = search,
+    /// Puts `search` in the place of the saved search labeled `old`, or adds it
+    /// when there is none.
+    pub fn save_search(&mut self, old: &str, search: SavedSearch) {
+        match self.searches.iter_mut().find(|s| s.label == old) {
+            Some(saved) => *saved = search,
             None => self.searches.push(search),
         }
     }
@@ -517,15 +531,21 @@ pub(crate) fn step_within(
 }
 
 /// Moves remapped keys, replacing stale entries already at their new paths.
-fn remap_keys<V>(map: &mut BTreeMap<PathBuf, V>, remap: impl Fn(&Path) -> Option<PathBuf>) {
-    let moves: Vec<(PathBuf, PathBuf)> = map
-        .keys()
-        .filter_map(|old| Some((old.clone(), remap(old)?)))
-        .collect();
-    let moved: Vec<(PathBuf, V)> = moves
+fn remap_keys<M, V>(map: &mut M, remap: impl Fn(&Path) -> Option<PathBuf>)
+where
+    M: Default + IntoIterator<Item = (PathBuf, V)> + Extend<(PathBuf, V)>,
+{
+    let mut moved = Vec::new();
+    let kept = std::mem::take(map)
         .into_iter()
-        .filter_map(|(old, new)| Some((new, map.remove(&old)?)))
-        .collect();
+        .filter_map(|(path, value)| match remap(&path) {
+            Some(new) => {
+                moved.push((new, value));
+                None
+            }
+            None => Some((path, value)),
+        });
+    map.extend(kept);
     map.extend(moved);
 }
 
@@ -551,7 +571,6 @@ struct Disk {
     remember_views: bool,
     show_hidden: bool,
     folders_first: bool,
-    #[serde(with = "DiskSort")]
     sort: Sort,
     icon_size: u16,
     tab_panes: bool,
@@ -585,24 +604,6 @@ impl Default for Disk {
     fn default() -> Self {
         Disk::from(&Settings::default())
     }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(remote = "Sort")]
-struct DiskSort {
-    #[serde(with = "DiskSortKey")]
-    key: SortKey,
-    ascending: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(remote = "SortKey", rename_all = "lowercase")]
-enum DiskSortKey {
-    Name,
-    Modified,
-    Size,
-    Kind,
-    Recent,
 }
 
 /// A path as text, or as raw bytes when it is not UTF-8.
@@ -716,7 +717,7 @@ impl From<Disk> for Settings {
                 d.pending_tags
                     .map(|paths| paths.into_iter().map(PathBuf::from).collect())
             },
-            observed_tags: BTreeMap::new(),
+            observed_tags: HashMap::new(),
             default_view: d.default_view,
             remember_views: d.remember_views,
             listing: ListingOptions {

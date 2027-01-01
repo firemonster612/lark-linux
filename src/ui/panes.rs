@@ -21,8 +21,9 @@ use crate::browse::pane::{Display, Pane, Pick};
 use crate::browse::places::{self, Place};
 
 use super::browser::{Browser, Column, PendingScroll};
+use super::chrome::HEADER_H;
 use super::thumbs::ThumbCache;
-use super::{motion::Rect, surface};
+use super::{motion::Rect, surface, theme};
 use gpui::{CursorStyle, DragMoveEvent, EmptyView};
 
 #[path = "tiles.rs"]
@@ -56,6 +57,9 @@ actions!(
 #[action(namespace = lark, no_json)]
 pub(super) struct SelectDesk(pub usize);
 
+/// Space below a folder tile's file area.
+const PAD_B: f32 = 6.;
+
 /// Names a pane across tab changes, so a worker's result reaches the pane
 /// that asked for it.
 pub(super) type PaneId = u64;
@@ -64,6 +68,10 @@ pub(super) type PaneId = u64;
 pub struct PaneView {
     pub(super) pane_id: PaneId,
     pub(super) pane: Pane,
+    /// Restored with its desk, which hasn't been shown yet.
+    pub(super) unread: bool,
+    /// The generation whose folders a worker is counting items in.
+    pub(super) counting: Option<u64>,
     pub(super) display: Display,
     pub(super) columns: HashMap<PathBuf, Column>,
     pub(super) column_scrolls: HashMap<PathBuf, UniformListScrollHandle>,
@@ -75,6 +83,8 @@ pub struct PaneView {
     /// Size of the file area at the last render, for grid and paging math.
     pub(super) content_width: Pixels,
     pub(super) content_height: Pixels,
+    /// The bottom of the tile's header in the window, which its tips clear.
+    pub(super) head_bottom: Pixels,
     pub(super) slide: tiles::page::PageSlide,
     pub(super) switch: tiles::switch::Switch,
     pub(super) painted: std::rc::Rc<tiles::page::Painted>,
@@ -96,6 +106,8 @@ impl PaneView {
         PaneView {
             pane_id,
             pane: Pane::new(dir, pick),
+            unread: false,
+            counting: None,
             display,
             columns: HashMap::new(),
             column_scrolls: HashMap::new(),
@@ -110,6 +122,7 @@ impl PaneView {
             painted: Default::default(),
             hovered: false,
             content_height: px(560.),
+            head_bottom: px(0.),
             image_cache: ThumbCache::new(cx),
             image_cache_generation: 0,
             facts: Default::default(),
@@ -349,6 +362,9 @@ impl Browser {
             self.park_companions(cx);
             self.tab = ix;
             self.restore_companions();
+            for pane in &mut self.tabs[ix].panes {
+                pane.slide.fade_in();
+            }
         }
         self.reveal_tab();
         self.focus_active(window, cx);
@@ -552,6 +568,7 @@ impl Browser {
                 continue;
             }
             let tile = positioned(r).opacity(frame.opacity).overflow_hidden();
+            let head_bottom = theme::TAB_BAR_H + px(r.y + HEADER_H);
             match frame.part {
                 Part::Divider(edge) => board = board.child(self.divider(edge, r)),
                 Part::Tile(Tile::Folder(id)) => {
@@ -561,7 +578,7 @@ impl Browser {
                             .closing
                             .as_ref()
                             .filter(|(old, _, _)| *old == id)
-                            .map(|(_, _, page)| page.render(self, window).top(px(54.)));
+                            .map(|(_, _, page)| page.render(self, window).top(px(HEADER_H)));
                         board = board.child(
                             tile.bg(self.theme.paper_low)
                                 .shadow(surface::sheet(&self.theme))
@@ -575,9 +592,10 @@ impl Browser {
                             this.pending_scroll = Some(PendingScroll::Lead);
                         }
                         this.content_width = px(r.width);
+                        this.head_bottom = head_bottom;
                         let scope = this.render_scope(cx);
-                        this.content_height =
-                            px((r.height - 60. - if scope.is_some() { 40. } else { 0. }).max(0.));
+                        let scope_h = if scope.is_some() { 40. } else { 0. };
+                        this.content_height = px((r.height - HEADER_H - PAD_B - scope_h).max(0.));
                         this.prepare_pane(window, cx);
                         let t = &this.theme;
                         let sheet = if this.is_active_pane() {
@@ -589,7 +607,7 @@ impl Browser {
                             .id(("pane", id))
                             .flex()
                             .flex_col()
-                            .pb(px(6.))
+                            .pb(px(PAD_B))
                             .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
                                 this.activate_pane(id, window, cx)
                             }))
@@ -608,13 +626,13 @@ impl Browser {
                     if !frame.closing {
                         board = board.child(
                             tile.child(self.render_inspector(r, cx))
-                                .child(self.details_header(cx)),
+                                .child(self.details_header(head_bottom, cx)),
                         );
                     }
                 }
                 Part::Tile(Tile::Queue) => {
                     if !frame.closing {
-                        board = board.child(tile.child(self.render_queue(cx)));
+                        board = board.child(tile.child(self.render_queue(head_bottom, cx)));
                     }
                 }
             }

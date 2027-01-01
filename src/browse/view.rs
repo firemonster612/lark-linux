@@ -28,7 +28,8 @@ impl Default for ListingOptions {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SortKey {
     Name,
     Modified,
@@ -37,7 +38,7 @@ pub enum SortKey {
     Recent,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Sort {
     pub key: SortKey,
     pub ascending: bool,

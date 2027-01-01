@@ -5,6 +5,7 @@ mod cache;
 pub(super) use cache::ThumbCache;
 
 use super::browser::Browser;
+use crate::browse::listing::Entry;
 use gpui::Context;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -47,8 +48,15 @@ impl Thumbs {
         }
     }
 
+    /// Queues a thumbnail of `entry` if it is an image, a PDF or a video.
+    pub fn request_for(&mut self, entry: &Entry) {
+        if !entry.is_dir && lark::media::can_thumbnail(&entry.path) {
+            self.request(&entry.path, entry.modified);
+        }
+    }
+
     /// Queues a thumbnail unless one exists or is on its way.
-    pub fn request(&mut self, path: &Path, modified: Option<SystemTime>) {
+    fn request(&mut self, path: &Path, modified: Option<SystemTime>) {
         let key = (path.to_path_buf(), modified);
         if self.states.contains_key(&key) {
             return;
@@ -96,7 +104,7 @@ pub fn make(path: &Path) -> Option<Thumb> {
 impl Browser {
     // ----- Thumbnails -----
 
-    /// Queues thumbnails for images, PDFs and videos at visible `positions`.
+    /// Queues thumbnails for the files at visible `positions`.
     pub(super) fn request_thumbs(&mut self, positions: Range<usize>, cx: &mut Context<Self>) {
         let end = positions.end.min(self.pane.visible.len());
         let start = positions.start.min(end);
@@ -104,15 +112,12 @@ impl Browser {
         let (tab, pane) = self.current_slot();
         let pane = &self.tabs[tab].panes[pane].pane;
         for &ix in &pane.visible[start..end] {
-            let e = &pane.entries()[ix];
-            if !e.is_dir && lark::media::can_thumbnail(&e.path) {
-                self.thumbs.request(&e.path, e.modified);
-            }
+            self.thumbs.request_for(&pane.entries()[ix]);
         }
         self.pump_thumbs(cx);
     }
 
-    fn pump_thumbs(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn pump_thumbs(&mut self, cx: &mut Context<Self>) {
         while let Some((path, modified)) = self.thumbs.start_next() {
             cx.spawn(async move |this, cx| {
                 let source = path.clone();

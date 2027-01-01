@@ -7,14 +7,14 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use super::control::Gate;
+use super::linux::clone_file;
 use super::transfer::Step;
-use super::{create_named, create_unique, fail, rename_noreplace, Conflict};
+use super::{create_named, create_unique, fail, rename_noreplace, Conflict, Control};
 
 pub(super) struct Progress<'a> {
     pub(super) done: u64,
     pub(super) total: u64,
-    pub(super) gate: Gate<'a>,
+    pub(super) control: &'a Control,
     pub(super) report: &'a mut dyn FnMut(u64, u64),
 }
 
@@ -27,7 +27,7 @@ impl Progress<'_> {
     fn advance(&mut self, bytes: u64) -> io::Result<()> {
         self.done += bytes;
         self.report();
-        if self.gate.stopped() {
+        if self.control.stopped() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
         Ok(())
@@ -239,24 +239,16 @@ fn fill(
     progress: &mut Progress,
     copied: &mut Vec<Copied>,
 ) -> io::Result<Stamp> {
-    if let Some(control) = progress.gate.control {
-        control.copying(src);
-    }
+    progress.control.copying(src);
     progress.advance(0)?;
     let mut src_stamp = stamp(meta);
     if let Some(mut out) = file {
         let mut input = File::open(src)?;
         src_stamp = stamp(&input.metadata()?);
-        let mut buf = vec![0; 1 << 20];
-        loop {
-            let n = match input.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            };
-            out.write_all(&buf[..n])?;
-            progress.advance(n as u64)?;
+        if clone_file(&input, &out) {
+            progress.advance(src_stamp.len)?;
+        } else {
+            copy_bytes(&mut input, &mut out, progress)?;
         }
         out.set_modified(meta.modified()?)?;
     } else if meta.is_dir() {
@@ -278,15 +270,29 @@ fn fill(
     Ok(src_stamp)
 }
 
-pub(super) fn tree_size(path: &Path, gate: Gate) -> Option<u64> {
-    if gate.cancelled() {
+fn copy_bytes(input: &mut File, out: &mut File, progress: &mut Progress) -> io::Result<()> {
+    let mut buf = vec![0; 1 << 20];
+    loop {
+        let n = match input.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        out.write_all(&buf[..n])?;
+        progress.advance(n as u64)?;
+    }
+}
+
+pub(super) fn tree_size(path: &Path, control: &Control) -> Option<u64> {
+    if control.is_cancelled() {
         return None;
     }
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() => match fs::read_dir(path) {
-            Ok(entries) => entries
-                .flatten()
-                .try_fold(0, |sum, entry| Some(sum + tree_size(&entry.path(), gate)?)),
+            Ok(entries) => entries.flatten().try_fold(0, |sum, entry| {
+                Some(sum + tree_size(&entry.path(), control)?)
+            }),
             Err(_) => Some(0),
         },
         Ok(m) if m.is_file() => Some(m.len()),

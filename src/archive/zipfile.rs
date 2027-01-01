@@ -59,11 +59,12 @@ fn kind(file: &ZipFileEntry<'_>) -> Kind {
     }
 }
 
-pub(super) fn list<R: Read + Seek>(reader: R) -> Result<Vec<Item>, Error> {
+pub(super) fn list<R: Read + Seek>(reader: R, progress: &Progress) -> Result<Vec<Item>, Error> {
     let mut zip = open(reader)?;
     let mut items = Vec::new();
     let mut used = 0;
     for file in zip.files().map_err(read_error)? {
+        progress.advance(0).map_err(Error::reading)?;
         let file = file.map_err(read_error)?;
         let item = Item::new(&file.name().map_err(read_error)?, kind(&file), file.size());
         list_item(&mut items, &mut used, item, MAX_LIST_BYTES)?;

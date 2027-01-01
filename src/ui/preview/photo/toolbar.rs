@@ -1,24 +1,28 @@
 //! The photo editor's fixed-height toolbar. In a narrow window the color
 //! and size pickers fold into one button each that unfolds in place.
 
-use gpui::{canvas, div, point, prelude::*, px, Context, ElementId, Hsla, MouseButton};
+use gpui::{canvas, div, point, prelude::*, px, Context, Div, ElementId, MouseButton, Stateful};
 
 use super::edit::Order;
 use super::marks::{self, Cmd, Pt, Tool, COLORS, LENS_ZOOM, WIDTHS};
 use super::stage::{paint_cmds, rgb};
 use super::{Photo, Picker, ZOOM_STEP};
+use crate::ui::preview::viewer_bar::{divider, tool};
 use crate::ui::surface;
-use crate::ui::theme::Theme;
+use crate::ui::widgets::controls::button;
 use crate::ui::widgets::tip;
 
-/// Below this stage width the pickers fold and the labels hide.
-const COMPACT_W: f32 = 820.;
+/// Below this width the pickers fold.
+const COMPACT_W: f32 = 640.;
 
 impl Photo {
-    pub(in crate::ui::preview) fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(in crate::ui::preview) fn toolbar(
+        &self,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let t = &self.theme;
-        let width: f32 = self.stage.get().size.width.into();
-        let compact = width > 0. && width < COMPACT_W;
+        let compact = width < COMPACT_W;
         let ready = self.picture().is_some();
         let selected = self.selected.is_some();
         let can_undo = ready && self.history.can_undo();
@@ -31,7 +35,7 @@ impl Photo {
             .and_then(|i| self.history.marks.get(i))
             .map_or(self.tool, marks::Mark::tool);
 
-        let tools = segment(t).children(Tool::ALL.iter().enumerate().map(|(i, &tool)| {
+        let tools = group().children(Tool::ALL.iter().enumerate().map(|(i, &tool)| {
             self.button(
                 ("photo-tool", i),
                 tool.label(),
@@ -49,16 +53,21 @@ impl Photo {
         let swatch = |i: usize, folded: bool| {
             let (name, c) = COLORS[i];
             let on = !folded && i == self.color;
-            div()
-                .id(("photo-color", i))
-                .size(px(18.))
-                .flex_none()
-                .rounded_full()
-                .bg(rgb(c))
-                .border_1()
-                .border_color(t.line)
-                .when(on, |d| d.shadow(vec![surface::ring(t.accent, 2.)]))
-                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            // The ring a chosen tag wears in the menus.
+            let chosen = vec![
+                surface::ring(t.fg, 3.5),
+                surface::ring(t.glass(false).0, 2.),
+            ];
+            tool(("photo-color", i), false, true, t)
+                .child(
+                    div()
+                        .size(px(16.))
+                        .rounded_full()
+                        .bg(rgb(c))
+                        .border_1()
+                        .border_color(t.line)
+                        .when(on, |d| d.shadow(chosen)),
+                )
                 .tooltip(tip(if folded { "Color" } else { name }, t))
                 .on_click(cx.listener(move |p, _, _, cx| {
                     if folded {
@@ -70,14 +79,9 @@ impl Photo {
                 }))
         };
         let colors = if fold(Picker::Colors) {
-            div().flex().px(px(5.)).child(swatch(self.color, true))
+            group().child(swatch(self.color, true))
         } else {
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(7.))
-                .px(px(3.))
-                .children((0..COLORS.len()).map(|i| swatch(i, false)))
+            group().children((0..COLORS.len()).map(|i| swatch(i, false)))
         };
 
         let size_names: [&'static str; 3] = match subject {
@@ -103,12 +107,11 @@ impl Photo {
             }))
         };
         let sizes = if fold(Picker::Widths) {
-            segment(t).child(width_button(self.width, true))
+            group().child(width_button(self.width, true))
         } else {
-            segment(t).children((0..WIDTHS.len()).map(|i| width_button(i, false)))
+            group().children((0..WIDTHS.len()).map(|i| width_button(i, false)))
         };
-        let lens_zoom = segment(t)
-            .items_center()
+        let lens_zoom = group()
             .child(
                 self.button(
                     "photo-lens-less",
@@ -262,41 +265,22 @@ impl Photo {
                 })),
             );
 
-        let save = div()
-            .id("photo-save")
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(6.))
-            .h(px(28.))
-            .px(px(10.))
-            .rounded(px(7.))
+        let label = if self.saving {
+            "Saving…"
+        } else {
+            "Save copy"
+        };
+        let save = button("photo-save", label, true, can_save, t)
             .text_size(px(12.5))
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .when(can_save, |d| {
-                d.bg(t.selection)
-                    .text_color(t.selection_fg)
-                    .hover(|d| d.bg(t.accent))
+                d.active(|d| d.opacity(0.76))
                     .on_click(cx.listener(|p, _, _, cx| p.save(cx)))
             })
-            .when(!can_save, |d| {
-                d.bg(t.segment_bg).text_color(t.fg2).opacity(0.6)
-            })
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .tooltip(tip(
                 "Save a full-size PNG copy next to the original (Ctrl+S)",
                 t,
-            ))
-            .child(glyph(
-                Glyph::Save,
-                if can_save { t.selection_fg } else { t.fg2 },
-            ))
-            .when(!compact, |d| {
-                d.child(if self.saving {
-                    "Saving…"
-                } else {
-                    "Save copy"
-                })
-            });
+            ));
 
         let row = |id| {
             div()
@@ -305,16 +289,13 @@ impl Photo {
                 .flex_none()
                 .items_center()
                 .gap(px(8.))
-                .px(px(10.))
                 .h(px(32.))
         };
         div()
             .flex()
             .flex_col()
             .flex_none()
-            .gap(px(4.))
-            .py(px(4.))
-            .text_color(t.fg)
+            .gap(px(2.))
             .child(crate::ui::scroll::horizontal(
                 row("photo-drawing-tools").child(tools).child(style),
                 None,
@@ -339,60 +320,23 @@ impl Photo {
         g: Glyph,
         on: bool,
         enabled: bool,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> Stateful<Div> {
         let t = &self.theme;
-        div()
-            .id(id)
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(px(28.))
-            .rounded(px(6.))
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        tool(id, on, enabled, t)
             .tooltip(tip(label, t))
-            .when(on, |d| {
-                d.bg(t.segment_on)
-                    .shadow(vec![surface::ring(t.popup_border, 1.)])
-            })
-            .when(!on && enabled, |d| d.hover(|d| d.bg(t.hover)))
-            .when(!enabled, |d| d.opacity(0.35))
-            .child(glyph(g, if on { t.accent_text } else { t.fg2 }))
+            .child(glyph(g))
     }
 
-    fn label_button(&self, id: &'static str, text: String) -> gpui::Stateful<gpui::Div> {
-        let t = &self.theme;
-        div()
-            .id(id)
+    fn label_button(&self, id: &'static str, text: String) -> Stateful<Div> {
+        tool(id, false, true, &self.theme)
             .min_w(px(44.))
-            .h(px(28.))
             .px(px(4.))
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.))
-            .text_size(px(12.))
-            .text_color(t.fg2)
-            .hover(|d| d.bg(t.hover))
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .child(text)
     }
 }
 
-fn segment(t: &Theme) -> gpui::Div {
-    div()
-        .flex()
-        .flex_none()
-        .flex_wrap()
-        .gap(px(1.))
-        .p(px(2.))
-        .rounded(px(8.))
-        .bg(t.segment_bg)
-}
-
-fn divider(t: &Theme) -> gpui::Div {
-    div().w(px(1.)).h(px(20.)).flex_none().bg(t.line)
+fn group() -> Div {
+    div().flex().flex_none().items_center().gap(px(1.))
 }
 
 // ----- Toolbar glyphs, drawn as paths in a 16 px box -----
@@ -410,14 +354,15 @@ enum Glyph {
     ZoomIn,
     ZoomOut,
     Fit,
-    Save,
 }
 
-fn glyph(g: Glyph, color: Hsla) -> impl IntoElement {
+/// Drawn in the color of the text around it, so it inks with its button.
+fn glyph(g: Glyph) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, (), window, _| {
             let o = bounds.origin;
+            let color = window.text_style().color;
             let map = |p: Pt| point(o.x + px(p.x), o.y + px(p.y));
             for (cmds, paint, alpha) in glyph_paths(g) {
                 paint_cmds(window, &cmds, paint, color.opacity(alpha), &map);
@@ -567,11 +512,6 @@ fn glyph_paths(g: Glyph) -> Vec<(Vec<Cmd>, marks::Paint, f32)> {
             s(line(&[(10., 2.), (14., 2.), (14., 6.)])),
             s(line(&[(14., 10.), (14., 14.), (10., 14.)])),
             s(line(&[(6., 14.), (2., 14.), (2., 10.)])),
-        ],
-        Glyph::Save => vec![
-            s(line(&[(8., 1.5), (8., 10.)])),
-            s(line(&[(4.5, 6.5), (8., 10.), (11.5, 6.5)])),
-            s(line(&[(2., 11.), (2., 14.), (14., 14.), (14., 11.)])),
         ],
     }
 }

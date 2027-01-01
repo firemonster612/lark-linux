@@ -53,9 +53,13 @@ impl Browser {
     pub(in crate::ui) fn watch_cloud(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(2)).await;
-            let Ok((serial, rc, folders, pins)) = this.update(cx, |b, _| {
+            let Ok((serial, folders, pins)) = this.update(cx, |b, cx| {
                 let mut folders = Vec::new();
-                let ids: Vec<_> = b.tabs[b.tab].panes.iter().map(|p| p.pane_id).collect();
+                // Nothing to keep current while the user is in another app.
+                let ids: Vec<_> = match cx.active_window() {
+                    Some(_) => b.tabs[b.tab].panes.iter().map(|p| p.pane_id).collect(),
+                    None => Vec::new(),
+                };
                 for id in ids {
                     b.with_pane(id, |b| {
                         let Some(target) = b.cloud.target(&b.pane.dir, true) else {
@@ -81,12 +85,7 @@ impl Browser {
                         folders.push((id, b.pane.generation(), target.account, paths));
                     });
                 }
-                (
-                    b.cloud.serial,
-                    b.cloud.rclone(),
-                    folders,
-                    b.cloud.pins.clone(),
-                )
+                (b.cloud.serial, folders, b.cloud.pins.clone())
             }) else {
                 break;
             };
@@ -102,10 +101,9 @@ impl Browser {
                             .native()
                             .then(dropbox::Client::connect)
                             .and_then(Result::ok);
-                        let queue = rc
-                            .as_ref()
-                            .filter(|_| !account.native())
-                            .and_then(|r| control::Queue::read(r, &account.name).ok());
+                        let queue = (!account.native())
+                            .then(|| control::Queue::read(&account.name).ok())
+                            .flatten();
                         let mut status = HashMap::new();
                         for (path, folder) in paths {
                             let Some(target) = account.target(&path, folder) else {
@@ -113,7 +111,7 @@ impl Browser {
                             };
                             let state = if account.native() {
                                 db.as_mut()
-                                    .and_then(|client| client.status(&path, folder))
+                                    .and_then(|client| client.status(&path))
                                     .unwrap_or(Status::Error)
                             } else {
                                 let pinned = pins.iter().any(|pin| pin.matches(&target));
@@ -170,10 +168,7 @@ impl Browser {
             return self.place_row(id, a.icon(), a.name.clone(), on);
         };
         let detail = usage(space.total, space.total.saturating_sub(space.used));
-        self.row_base(id, on)
-            .h(px(44.))
-            .gap(px(9.))
-            .px(px(2.))
+        self.gauge_row(id, on)
             .child(gauge(
                 a.icon(),
                 Some(space.used as f32 / space.total as f32),

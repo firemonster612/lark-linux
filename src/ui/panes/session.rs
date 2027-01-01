@@ -8,14 +8,18 @@ use std::time::Duration;
 
 use gpui::{Context, Subscription, Task, Window, WindowBounds};
 
-use crate::browse::pane::Pick;
+use crate::browse::pane::{Counted, Pane, Pick};
 use crate::browse::session::{self, Desk, Geometry, Tile as SavedTile, WindowState};
 
 use super::super::browser::Browser;
-use super::{tiles::Board, Tab};
+use super::{tiles::Board, PaneId, Tab};
 
 /// How often a window checks whether its desks changed.
 const EVERY: Duration = Duration::from_secs(3);
+
+/// Written desks without their selections, which can be large, and how often
+/// each pane's had changed.
+type Written = (WindowState, Vec<(PaneId, u64)>);
 
 /// A window's place in the saved session.
 #[derive(Default)]
@@ -23,7 +27,7 @@ pub(in crate::ui) struct Session {
     id: u64,
     file: Option<PathBuf>,
     /// The desks as last written, so unchanged desks aren't written again.
-    written: Option<WindowState>,
+    written: Option<Written>,
     geometry: Option<Geometry>,
     closed: Arc<Mutex<bool>>,
     /// Quitting saves every window, so closing them then forgets none.
@@ -43,13 +47,15 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(saved) = saved.map(WindowState::resolved) {
-            if !saved.desks.is_empty() {
+        match saved.map(WindowState::usable) {
+            Some(saved) if !saved.desks.is_empty() => {
                 self.restore_desks(saved, cx);
                 if let Some((dir, pick)) = extra {
                     self.open_tab_at_end(dir, pick, cx);
                 }
+                self.read_shown_desk(cx);
             }
+            _ => self.after_begin(cx),
         }
         self.reveal_tab();
         window.focus(&self.files_focus);
@@ -61,7 +67,6 @@ impl Browser {
             closed: Arc::default(),
             quitting: false,
             _saver: Some(cx.spawn(async move |this, cx| loop {
-                cx.background_executor().timer(EVERY).await;
                 let Ok(changed) = this.update(cx, |this, _| this.unsaved_desks()) else {
                     return;
                 };
@@ -76,11 +81,12 @@ impl Browser {
                         })
                         .await;
                 }
+                cx.background_executor().timer(EVERY).await;
             })),
             _subscriptions: vec![
                 cx.on_app_quit(|this, cx| {
                     this.session.quitting = true;
-                    let state = this.desks_state();
+                    let state = this.desks_state(Pane::lasting_selection);
                     let closed = this.session.closed.clone();
                     let task = this.session.file.clone().map(|file| {
                         cx.background_executor().spawn(async move {
@@ -100,7 +106,7 @@ impl Browser {
                 cx.on_release(|this, _| {
                     if let (Some(file), false) = (this.session.file.clone(), this.session.quitting)
                     {
-                        let state = this.desks_state();
+                        let state = this.desks_state(Pane::lasting_selection);
                         let mut closed = this
                             .session
                             .closed
@@ -113,13 +119,6 @@ impl Browser {
             ],
         };
         self.capture_geometry(window);
-        // Register immediately, so another window can close before the first timer tick.
-        if let Some(file) = self.session.file.clone() {
-            let state = self.desks_state();
-            if session::store(&file, state.clone()).is_ok() {
-                self.session.written = Some(state);
-            }
-        }
     }
 
     pub(in crate::ui) fn capture_geometry(&mut self, window: &Window) {
@@ -136,16 +135,22 @@ impl Browser {
     /// the file to write them to.
     fn unsaved_desks(&mut self) -> Option<(PathBuf, WindowState, Arc<Mutex<bool>>)> {
         let file = self.session.file.clone()?;
-        let state = self.desks_state();
-        if self.session.written.as_ref() == Some(&state) {
+        let panes = self.tabs.iter().flat_map(|t| &t.panes);
+        let selections = panes
+            .map(|p| (p.pane_id, Counted::changes(&p.pane.selected)))
+            .collect();
+        let now = Some((self.desks_state(|_| Vec::new()), selections));
+        if self.session.written == now {
             return None;
         }
-        self.session.written = Some(state.clone());
+        self.session.written = now;
+        let state = self.desks_state(Pane::lasting_selection);
         Some((file, state, self.session.closed.clone()))
     }
 
-    /// Every desk as it stands, for the session file.
-    fn desks_state(&mut self) -> WindowState {
+    /// Every desk as it stands, for the session file, with what `selected`
+    /// gives for each pane.
+    fn desks_state(&mut self, selected: fn(&Pane) -> Vec<PathBuf>) -> WindowState {
         let desks = (0..self.tabs.len())
             .map(|ix| {
                 let current = ix == self.tab;
@@ -155,8 +160,11 @@ impl Browser {
                     .filter_map(|id| {
                         self.with_pane(id, |this| SavedTile {
                             dir: this.pane.dir.clone(),
-                            scroll_top: this.scroll_top(),
-                            selected: this.pane.lasting_selection(),
+                            scroll_top: this
+                                .pane
+                                .scroll_to_come()
+                                .unwrap_or_else(|| this.scroll_top()),
+                            selected: selected(&this.pane),
                         })
                     })
                     .collect();
@@ -197,6 +205,7 @@ impl Browser {
                 .map(|tile| {
                     let mut pane = self.new_pane_picking(tile.dir, Pick::Paths(tile.selected), cx);
                     pane.pane.scroll_on_load(tile.scroll_top);
+                    pane.unread = true;
                     pane
                 })
                 .collect();
@@ -211,9 +220,31 @@ impl Browser {
         self.tabs = tabs;
         self.tab = saved.current.min(self.tabs.len() - 1);
         self.restore_companions();
-        let ids: Vec<_> = self.pane_ids();
-        for id in ids {
-            self.with_pane(id, |this| this.after_begin(cx));
+    }
+
+    /// Reads the current desk's restored folders when it is first shown.
+    /// Runs on every render.
+    pub(in crate::ui) fn read_shown_desk(&mut self, cx: &mut Context<Self>) {
+        let panes = self.tabs[self.tab].panes.iter_mut();
+        let unread: Vec<_> = panes
+            .filter_map(|p| {
+                let unread = std::mem::take(&mut p.unread);
+                unread.then(|| (p.pane_id, p.pane.generation(), p.pane.dir.clone()))
+            })
+            .collect();
+        for (id, generation, dir) in unread {
+            self.run(
+                move || session::existing_ancestor(&dir),
+                move |this, dir, cx| {
+                    this.with_pane(id, |this| {
+                        if this.pane.generation() == generation {
+                            this.pane.dir = dir;
+                            this.after_begin(cx);
+                        }
+                    });
+                },
+                cx,
+            );
         }
     }
 

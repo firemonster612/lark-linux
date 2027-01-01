@@ -1,16 +1,17 @@
 //! The Properties dialog for the selection, or for the folder when nothing
 //! is selected: name and icon, facts as label and value rows, and editable
 //! permissions. Each permission click applies at once to every item that
-//! has its own permissions. Escape, Enter, Done or a click outside closes it.
+//! has its own permissions.
 
 mod model;
 pub(super) mod unix;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{div, img, prelude::*, px, AnyElement, Context, KeyDownEvent, SharedString, Window};
+use gpui::{div, img, prelude::*, px, AnyElement, Context, SharedString, Window};
 
 use crate::browse::format;
 use crate::browse::kind::file_type;
@@ -18,15 +19,13 @@ use crate::browse::listing::Entry;
 
 use super::browser::Browser;
 use super::theme;
-use super::widgets::controls::{self as ui, Check, STRONG};
-use super::widgets::dialog::{self, Modal};
-use super::widgets::{body_text, ArtStyle};
+use super::widgets::controls::{self as ui, Check};
+use super::widgets::dialog::{self, Dialog, Modal, Sheet};
 use crate::assets;
 use model::{Agree, Class, ModeChange, Usage, ACCESS, SPECIAL};
-use unix::{Item, Kind};
+use unix::{Item, Kind, Names};
 
-const SHEET_W: f32 = 460.;
-const LABEL_W: f32 = 96.;
+const ART: f32 = 48.;
 
 pub(super) struct Properties {
     pub(super) modal: Modal,
@@ -45,6 +44,23 @@ impl Drop for Properties {
         self.usage
             .cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Dialog for Properties {
+    const NAME: &'static str = "Properties";
+    const WIDTH: f32 = dialog::FORM;
+
+    fn modal(b: &mut Browser) -> Option<&mut Modal> {
+        b.properties.as_mut().map(|p| &mut p.modal)
+    }
+
+    fn submit(b: &mut Browser, _: &mut Window, cx: &mut Context<Browser>) {
+        b.close_properties(cx);
+    }
+
+    fn close(b: &mut Browser, _: &mut Window, cx: &mut Context<Browser>) {
+        b.close_properties(cx);
     }
 }
 
@@ -96,8 +112,9 @@ impl Browser {
             move || {
                 let mut items = Vec::new();
                 let mut failed = Vec::new();
+                let mut names = Names::default();
                 for path in paths {
-                    match unix::read_item(&path) {
+                    match unix::read_item(&path, &mut names) {
                         Ok(item) => items.push(item),
                         Err(e) => failed.push(failure(&path, &e)),
                     }
@@ -204,16 +221,19 @@ impl Browser {
                 let Some(props) = this.live_properties(&usage) else {
                     return;
                 };
+                let mut modes = HashMap::new();
                 let mut failed = Vec::new();
                 for (path, result) in results {
                     match result {
                         Ok((mode, _)) => {
-                            let items = props.items.iter_mut().flatten();
-                            if let Some(item) = items.into_iter().find(|i| i.path == path) {
-                                item.mode = mode;
-                            }
+                            modes.insert(path, mode);
                         }
                         Err(e) => failed.push(e),
+                    }
+                }
+                for item in props.items.iter_mut().flatten() {
+                    if let Some(mode) = modes.get(&item.path) {
+                        item.mode = *mode;
                     }
                 }
                 props.busy = false;
@@ -238,93 +258,53 @@ impl Browser {
         let props = self.properties.as_ref()?;
         let t = &self.theme;
 
-        let mut body: Vec<AnyElement> = Vec::new();
-        match props.items.as_deref() {
-            None => body.push(ui::note("Reading…", t).into_any_element()),
-            Some([]) => {}
-            Some(items) => {
-                body.extend(self.facts(items, &props.usage));
-                body.push(ui::heading("Permissions").into_any_element());
-                body.extend(self.permission_rows(props, cx));
-            }
+        let items = props.items.as_deref();
+        let art = Some(self.properties_art(items));
+        let mut sheet = Sheet::new(dialog::title_beside(art, title(items), t));
+        sheet = match items {
+            None => sheet.row(ui::note("Reading…", t)),
+            Some([]) => sheet,
+            Some(items) => sheet
+                .row(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .children(self.facts(items, &props.usage)),
+                )
+                .row(div().flex_none().h(px(1.)).bg(t.line))
+                .row(ui::heading("Permissions"))
+                .row(self.permissions(props, cx)),
+        };
+        if let Some(error) = &props.error {
+            sheet = sheet.status(error.clone(), true, t);
         }
-
-        let title = title(props.items.as_deref());
-        let header = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(14.))
-            .px(px(dialog::PAD))
-            .pt(px(22.))
-            .pb(px(10.))
-            .child(self.properties_art(props.items.as_deref()))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(16.))
-                    .font_weight(STRONG)
-                    .truncate()
-                    .child(body_text("properties-name", title, t)),
-            );
-
-        let sheet = div()
-            .id("properties")
-            .key_context("Properties")
-            .track_focus(&props.modal.focus)
-            .flex()
-            .flex_col()
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
-                if matches!(e.keystroke.key.as_str(), "escape" | "enter") {
-                    cx.stop_propagation();
-                    this.close_properties(cx);
-                }
-            }))
-            .child(header)
-            .child(dialog::body(
-                div().id("properties-rows").children(body),
-                None,
-                t,
-            ))
-            .child(dialog::actions(
-                props.error.clone().map(|e| dialog::status(e, true, t)),
-                [ui::button("properties-done", "Done", true, true, t)
-                    .on_click(cx.listener(|this, _, _, cx| this.close_properties(cx)))],
-            ));
-
-        Some(dialog::frame(
-            &props.modal,
-            p,
-            SHEET_W,
-            sheet,
-            cx.listener(|this, _, _, cx| this.close_properties(cx)),
-            window,
-            t,
-        ))
+        sheet = sheet.buttons([ui::button("properties-done", "Done", true, true, t)
+            .on_click(cx.listener(|this, _, _, cx| this.close_properties(cx)))]);
+        Some(sheet.show::<Properties>(&props.modal, p, window, cx, t))
     }
 
     fn properties_art(&self, items: Option<&[Item]>) -> AnyElement {
         match items {
             Some([item]) => {
                 let entry = Entry {
-                    name: file_name(&item.path),
+                    name: format::file_name(&item.path),
                     path: item.path.clone(),
                     is_dir: item.kind == Kind::Folder || item.link_to_folder,
                     size: item.size,
                     modified: item.modified,
+                    broken: false,
                 };
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .size(px(48.))
-                    .child(self.entry_art(&entry, 48., ArtStyle::Small))
+                    .size(px(ART))
+                    .child(self.entry_art(&entry, ART))
                     .into_any_element()
             }
-            _ => img(assets::file_art(&file_type(""), theme::art_px(48.)))
-                .size(px(48.))
+            _ => img(assets::file_art(&file_type(""), theme::art_px(ART)))
+                .size(px(ART))
                 .flex_none()
                 .into_any_element(),
         }
@@ -376,132 +356,78 @@ impl Browser {
             .collect()
     }
 
-    fn permission_rows(&self, props: &Properties, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// A table of who may do what, the special bits, and the mode they make.
+    fn permissions(&self, props: &Properties, cx: &mut Context<Self>) -> impl IntoElement {
         let t = &self.theme;
         let editable = props.editable();
         let modes = props.modes();
-        let enabled =
-            !props.busy && !editable.is_empty() && editable.iter().all(|i| unix::may_chmod(i.uid));
-        let mut rows = Vec::new();
-
-        let header = div()
-            .flex()
-            .items_center()
-            .h(px(26.))
-            .text_size(px(12.5))
-            .text_color(t.fg2)
-            .child(div().w(px(LABEL_W)).flex_none())
-            .children(ACCESS.map(|a| div().flex_1().child(a)));
-        rows.push(header.into_any_element());
-        for class in Class::ALL {
-            rows.push(
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(32.))
-                    .text_size(px(13.))
-                    .child(
-                        div()
-                            .w(px(LABEL_W))
-                            .flex_none()
-                            .text_color(t.fg2)
-                            .child(class.label()),
-                    )
-                    .children(class.bits().map(|bit| {
-                        div()
-                            .flex_1()
-                            .child(self.permission_box(bit, None, &modes, enabled, cx))
-                    }))
-                    .into_any_element(),
-            );
-        }
-        rows.push(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_x(px(18.))
-                .gap_y(px(4.))
-                .pt(px(6.))
-                .pl(px(LABEL_W))
-                .children(
-                    SPECIAL.map(|(bit, label)| {
-                        self.permission_box(bit, Some(label), &modes, enabled, cx)
-                    }),
-                )
-                .into_any_element(),
-        );
-
-        let shown = model::shared(modes.iter().copied())
-            .or_else(|| model::shared(props.items.iter().flatten().map(|i| i.mode)));
-        if let Some(mode) = shown {
-            rows.push(
-                ui::fact(
-                    "Mode",
-                    format!("{} ({})", model::octal(mode), model::symbolic(mode)),
-                    t,
-                )
-                .mt(px(8.))
-                .into_any_element(),
-            );
-        }
         let reason = if editable.is_empty() {
             Some("Links have no permissions of their own.")
         } else if !editable.iter().all(|i| unix::may_chmod(i.uid)) {
             Some("Only the owner can change permissions.")
-        } else if editable.len() < props.items.iter().flatten().count() {
-            Some("Changes skip links, which have no permissions of their own.")
         } else {
             None
         };
-        rows.extend(reason.map(|r| ui::note(r, t).pt(px(6.)).into_any_element()));
-        rows
+        let skips_links = editable.len() < props.items.iter().flatten().count();
+        let note = reason.or_else(|| {
+            skips_links.then_some("Changes skip links, which have no permissions of their own.")
+        });
+        let mode = model::shared(modes.iter().copied())
+            .or_else(|| model::shared(props.items.iter().flatten().map(|i| i.mode)));
+        let access = ACCESS.map(|a| div().text_color(t.fg2).child(a).into_any_element());
+        let special =
+            SPECIAL.map(|(bit, label)| self.permission_box(bit, Some(label), &modes, reason, cx));
+        div()
+            .flex()
+            .flex_col()
+            .child(ui::cells("", access, t))
+            .children(Class::ALL.map(|class| {
+                let boxes = class
+                    .bits()
+                    .map(|bit| self.permission_box(bit, None, &modes, reason, cx));
+                ui::cells(class.label(), boxes, t)
+            }))
+            .child(ui::cells("Special", special, t))
+            .children(mode.map(|mode| {
+                let text = format!("{} ({})", model::octal(mode), model::symbolic(mode));
+                ui::fact("Mode", text, t)
+            }))
+            .children(note.map(|note| ui::note(note, t).pt(px(8.))))
     }
 
     /// A check box for one permission bit across the editable items: a check
-    /// when all have it, a dash when some do.
+    /// when all have it, a dash when some do. `locked` says why it can't
+    /// change.
     fn permission_box(
         &self,
         bit: u32,
         label: Option<&'static str>,
         modes: &[u32],
-        enabled: bool,
+        locked: Option<&'static str>,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let t = &self.theme;
         let state = match Agree::of(modes, bit) {
             Agree::All => Check::On,
             Agree::Some => Check::Mixed,
             Agree::None => Check::Off,
         };
-        div()
-            .id(SharedString::from(format!("perm-{bit:o}")))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .h(px(26.))
-            .when(!enabled, |d| d.opacity(0.38))
+        let id = SharedString::from(format!("perm-{bit:o}"));
+        let enabled = locked.is_none();
+        ui::checkbox(id, state, label.map(SharedString::from), enabled, t)
+            .why(locked.unwrap_or_default(), t)
             .when(enabled, |d| {
-                d.cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_permission(bit, cx)))
+                d.on_click(cx.listener(move |this, _, _, cx| this.toggle_permission(bit, cx)))
             })
-            .child(ui::checkbox(state, t))
-            .children(label.map(|l| div().text_size(px(13.)).child(l)))
+            .into_any_element()
     }
-}
-
-fn file_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || path.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    )
 }
 
 /// The item's name, or how many items there are.
 fn title(items: Option<&[Item]>) -> String {
     match items {
         None | Some([]) => "Properties".into(),
-        Some([item]) => file_name(&item.path),
+        Some([item]) => format::file_name(&item.path),
         Some(items) => format::items(items.len()),
     }
 }
@@ -509,7 +435,7 @@ fn title(items: Option<&[Item]>) -> String {
 fn kind_label(item: &Item) -> String {
     match item.kind {
         Kind::Folder => "Folder".into(),
-        Kind::File => file_type(&file_name(&item.path)).kind.into(),
+        Kind::File => file_type(&format::file_name(&item.path)).kind.into(),
         Kind::Link if item.link_to_folder => "Link to folder".into(),
         Kind::Link => "Link".into(),
         Kind::Other(label) => label.into(),
@@ -563,7 +489,7 @@ fn failure(path: &Path, e: &std::io::Error) -> String {
             s.split(" (os error").next().unwrap_or(&s).to_string()
         }
     };
-    format!("{}: {reason}", file_name(path))
+    format!("{}: {reason}", format::file_name(path))
 }
 
 /// "Couldn't read notes.txt: …", or a count with the first failure.
@@ -600,7 +526,7 @@ mod tests {
     fn size_summary_marks_a_running_count() {
         let usage = Usage::default();
         Usage::add(&usage, &usage.bytes, 1500);
-        let root = unix::read_item(Path::new("/")).unwrap();
+        let root = unix::read_item(Path::new("/"), &mut Names::default()).unwrap();
         assert!(size_summary(std::slice::from_ref(&root), &usage).ends_with("(counting…)"));
         usage.finish();
         assert_eq!(

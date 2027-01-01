@@ -1,21 +1,22 @@
 //! List view: a keyboard sortable header over a virtualized list of rows
 //! with artwork, a middle-shortened name and metadata columns. Rows and
-//! padding follow `designs/CANOPY-SPEC.md` §6. A selected row fills with ink.
+//! padding follow `designs/CANOPY-SPEC.md` §6. Sizes align at the right, so
+//! their digits line up.
 //!
 //! Columns come from `ColumnLayout`: drag a header's left edge to resize
-//! it, drag a header onto another to move it before that one, and
+//! it, which saves on release, drag a header onto another to move it before that one, and
 //! right-click the header row to show or hide columns. Name takes the room
 //! left, and columns drop from the right when it would go below
 //! `NAME_MIN`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use gpui::{
     div, prelude::*, px, uniform_list, AnyElement, Context, CursorStyle, DragMoveEvent, EmptyView,
-    Hsla, MouseButton, Render, Stateful, Window,
+    FontWeight, Hsla, MouseButton, Render, Stateful, Window,
 };
 
 use crate::browse::format;
@@ -23,30 +24,35 @@ use crate::browse::list_columns::{Column, ColumnLayout, NAME_MIN};
 use crate::browse::view::SortKey;
 
 use super::browser::Browser;
+use super::grid::SIDE;
 use super::panes::PaneId;
 use super::properties::unix::user_name;
 use super::theme::{self, Theme};
-use super::widgets::{item_row, line_icon, tip, Mark, FACT_SIZE, ROW_ART_W};
+use super::widgets::{item_row, line_icon, strength, tip, Mark, FACT_SIZE, ROW_ART_W};
 use super::{MoveEnd, MoveHome, MoveLeft, MoveRight, Open, TogglePreview};
 
 const HEADER_H: f32 = 30.;
-/// Space between the header and the first row.
-const HEADER_GAP: f32 = 3.;
+/// Space between the header's rule and the first row.
+const HEADER_GAP: f32 = 4.;
+/// Space below the last row.
+const FOOT: f32 = 12.;
+/// The file area's height that rows don't get.
+pub(super) const AROUND_ROWS: f32 = HEADER_H + HEADER_GAP + FOOT;
 /// Row padding before the artwork and after the metadata, and the gap
 /// between the artwork and the name.
-const ROW_PAD_L: f32 = 14.;
-const ROW_PAD_R: f32 = 10.;
-const ART_GAP: f32 = 10.;
+pub(super) const ROW_PAD_L: f32 = 8.;
+const ROW_PAD_R: f32 = 8.;
+pub(super) const ART_GAP: f32 = 10.;
 /// Space between the name and the metadata.
-const META_GAP: f32 = 6.;
+const META_GAP: f32 = 24.;
+/// Space after a column's text, before the next column.
+const CELL_GAP: f32 = 16.;
 /// The grip on a header's left edge that resizes it.
 const GRIP: f32 = 8.;
 
 /// The columns shown at one width.
 #[derive(Clone)]
 struct Layout {
-    /// Padding at either side of the list.
-    pad: f32,
     /// Room for Name and the columns after it.
     room: f32,
     /// The columns after Name, with their widths.
@@ -57,10 +63,8 @@ impl Layout {
     /// Fits `layout` in a tile `width` wide. The Name cell holds the artwork
     /// and the name.
     fn fit(layout: &ColumnLayout, width: f32, many_folders: bool) -> Self {
-        let pad = if width > 720. { 19. } else { 10. };
-        let room = row_width(width, pad) - ROW_PAD_L - META_GAP - ROW_PAD_R;
+        let room = row_width(width) - ROW_PAD_L - META_GAP - ROW_PAD_R;
         Layout {
-            pad,
             room,
             columns: layout.fit(room, many_folders),
         }
@@ -86,9 +90,14 @@ impl Layout {
 }
 
 /// uniform_list lays rows out at their intrinsic width, so each row gets
-/// its width explicitly. The right side keeps room for the scrollbar.
-fn row_width(width: f32, pad: f32) -> f32 {
-    width - 2. * pad - 12.
+/// its width explicitly. The scrollbar fits beside them.
+fn row_width(width: f32) -> f32 {
+    width - 2. * SIDE
+}
+
+/// Whether a column lines up at its right edge, as numbers do.
+fn right_aligned(column: Column) -> bool {
+    column == Column::Size
 }
 
 /// What the optional columns show beyond the listing, read on a worker for
@@ -101,11 +110,19 @@ pub(super) struct Facts {
     owner: String,
 }
 
-/// Facts by path for one folder generation. `None` is asked or unreadable.
+/// Facts by path for one folder generation. `None` is unreadable.
 #[derive(Default)]
 pub(super) struct FactCache {
     generation: u64,
+    asked: HashSet<PathBuf>,
     facts: HashMap<PathBuf, Option<Facts>>,
+}
+
+impl FactCache {
+    /// Reads every row again, showing what was read before until then.
+    pub(super) fn expire(&mut self) {
+        self.asked.clear();
+    }
 }
 
 /// A header being resized by its left edge, in tile `pane`. Every tile's
@@ -156,11 +173,20 @@ impl Browser {
         change: impl FnOnce(&mut ColumnLayout),
         cx: &mut Context<Self>,
     ) {
+        self.lay_out_list_columns(change, cx);
+        self.save_settings(cx);
+    }
+
+    /// Changes the columns without saving them, for a drag in progress.
+    fn lay_out_list_columns(
+        &mut self,
+        change: impl FnOnce(&mut ColumnLayout),
+        cx: &mut Context<Self>,
+    ) {
         let dir = self.pane.dir.clone();
         let mut layout = self.list_columns().clone();
         change(&mut layout);
         self.saved.settings.set_columns(&dir, layout);
-        self.save_settings(cx);
         cx.notify();
     }
 
@@ -186,7 +212,8 @@ impl Browser {
         let style = RowStyle {
             active: window.is_window_active() && self.is_active_pane(),
             focused: self.files_focus.is_focused(window),
-            width: row_width(width, layout.pad),
+            width: row_width(width),
+            fg2: [t.fg2, t.selected_fg2()],
             folder_line: self.many_folders() && !layout.shows(Column::Path),
             layout: layout.clone(),
         };
@@ -207,9 +234,9 @@ impl Browser {
             }),
         )
         .flex_1()
-        .pl(px(layout.pad + 2.))
+        .pl(px(SIDE))
         .pt(px(HEADER_GAP))
-        .pb(px(12.));
+        .pb(px(FOOT));
 
         div()
             .size_full()
@@ -218,8 +245,11 @@ impl Browser {
             .child(
                 div()
                     .flex_none()
-                    .pl(px(layout.pad + 2. + ROW_PAD_L))
-                    .w(px(width - layout.pad - 2. - ROW_PAD_R - 8.))
+                    .mx(px(SIDE))
+                    .pl(px(ROW_PAD_L))
+                    .pr(px(ROW_PAD_R))
+                    .border_b_1()
+                    .border_color(t.line)
                     .child(header),
             )
             .child(super::scroll::list(rows, Some(&self.list_scroll), t.fg))
@@ -277,7 +307,7 @@ impl Browser {
                             .right(px(-5.))
                             .rounded(px(4.))
                             .border_2()
-                            .border_color(t.accent),
+                            .border_color(t.focus),
                     )
                 })
                 .drag_over::<Moving>(move |s, _, _, _| s.text_color(accent))
@@ -322,7 +352,7 @@ impl Browser {
                 .id(("column-grip", i))
                 .group("column-grip")
                 .absolute()
-                .left(px(-GRIP / 2. - 4.))
+                .left(px(-(GRIP + CELL_GAP) / 2.))
                 .top(px(6.))
                 .bottom(px(6.))
                 .w(px(GRIP))
@@ -342,18 +372,22 @@ impl Browser {
                 column,
                 theme: t.clone(),
             };
+            let label = div()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(column.label());
+            let arrow = (column.sort_key() == Some(sort.key)).then(|| arrow(t.fg));
+            // The arrow goes inside, so a label keeps its column's edge.
             let header = button(i + 1, column)
                 .size_full()
-                .pr(px(8.))
-                .child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .child(column.label()),
-                )
-                .when(column.sort_key() == Some(sort.key), |d| {
-                    d.child(arrow(t.fg))
+                .pr(px(CELL_GAP))
+                .map(|d| {
+                    if right_aligned(column) {
+                        d.justify_end().children(arrow).child(label)
+                    } else {
+                        d.child(label).children(arrow)
+                    }
                 })
                 // Marks the drag as no file drag, so file drop targets such
                 // as the Favorites pin ignore it. See `dragging_files`.
@@ -399,8 +433,9 @@ impl Browser {
             .track_focus(&focus)
             .flex()
             .items_center()
-            .h(px(HEADER_H))
+            .h(px(HEADER_H - 1.))
             .text_size(px(FACT_SIZE))
+            .font_weight(FontWeight::SEMIBOLD)
             // These shadow the file list's bindings while the header has focus.
             .on_action(cx.listener(move |this, _: &MoveLeft, _, cx| step(this, -1, cx)))
             .on_action(cx.listener(move |this, _: &MoveRight, _, cx| step(this, 1, cx)))
@@ -432,8 +467,13 @@ impl Browser {
                 // no column drops and the right edge stays put.
                 let others: f32 = widths.iter().map(|&(_, w)| w).sum::<f32>() - widths[at].1;
                 let width = right - f32::from(e.event.position.x);
-                this.change_list_columns(|l| l.resize(column, width, room - NAME_MIN - others), cx);
+                this.lay_out_list_columns(
+                    |l| l.resize(column, width, room - NAME_MIN - others),
+                    cx,
+                );
             }))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::save_resize))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::save_resize))
             .child(name)
             .children(fixed)
     }
@@ -452,19 +492,17 @@ impl Browser {
         if cache.generation != generation {
             *cache = FactCache {
                 generation,
-                facts: HashMap::new(),
+                ..FactCache::default()
             };
         }
         let wanted: Vec<PathBuf> = paths
             .into_iter()
-            .filter(|p| !cache.facts.contains_key(p))
+            .filter(|p| !cache.asked.contains(p))
             .collect();
         if wanted.is_empty() {
             return;
         }
-        for path in &wanted {
-            cache.facts.insert(path.clone(), None);
-        }
+        cache.asked.extend(wanted.iter().cloned());
         cx.spawn(async move |this, cx| {
             let read = cx
                 .background_executor()
@@ -499,7 +537,9 @@ impl Browser {
             style.active,
             style.focused && self.pane.lead == Some(ix),
         );
-        let muted = t.fg2;
+        let muted = style.fg2[usize::from(mark.fill(t).is_some())];
+        let strength = strength(self.ops.is_cut(&entry.path));
+        let shown = if self.switch.active() { 0. } else { strength };
         let facts = self.facts.facts.get(&entry.path).cloned().flatten();
         let date = |time: Option<SystemTime>| time.map(format::date).unwrap_or_default();
 
@@ -507,10 +547,11 @@ impl Browser {
             let cell = div()
                 .flex_none()
                 .w(px(w))
-                .pr(px(8.))
+                .pr(px(CELL_GAP))
                 .overflow_hidden()
                 .text_ellipsis()
-                .whitespace_nowrap();
+                .whitespace_nowrap()
+                .when(right_aligned(column), |d| d.flex().justify_end());
             let text = match column {
                 Column::Tags => {
                     return cell
@@ -539,7 +580,7 @@ impl Browser {
 
         let renaming = self.is_active_pane() && self.renaming() == Some(entry.path.as_path());
         let (name, cut) = if renaming {
-            let field = div().flex_1().min_w_0().child(self.rename_field(false, cx));
+            let field = div().flex_1().min_w_0().child(self.rename_field(cx));
             (field, false)
         } else {
             let room = style.width
@@ -576,19 +617,16 @@ impl Browser {
                     .relative()
                     .child(self.switch.art(ix))
                     .children(self.cloud_badge(entry, false))
-                    .when(self.switch.active(), |d| d.opacity(0.)),
+                    .opacity(shown),
             )
-            .child(
-                name.ml(px(ART_GAP))
-                    .mr(px(META_GAP))
-                    .when(self.switch.active(), |d| d.opacity(0.)),
-            )
+            .child(name.ml(px(ART_GAP)).mr(px(META_GAP)).opacity(shown))
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .text_size(px(12.5))
                     .text_color(muted)
+                    .opacity(strength)
                     .children(fixed),
             );
         item_row(("row", ix), mark, style.width, t, content)
@@ -606,6 +644,8 @@ struct RowStyle {
     /// The file list has keyboard focus.
     focused: bool,
     width: f32,
+    /// Secondary text, plain and on a selected row.
+    fg2: [Hsla; 2],
     /// Items from many folders name their folder under the name when no
     /// Path column shows it.
     folder_line: bool,
@@ -682,8 +722,7 @@ mod tests {
         assert!(keys(300.).is_empty());
         for w in [300., 450., 600., 900.] {
             let fitted = Layout::fit(&layout, w, false);
-            let name =
-                row_width(w, fitted.pad) - ROW_PAD_L - META_GAP - ROW_PAD_R - fitted.meta_w();
+            let name = row_width(w) - ROW_PAD_L - META_GAP - ROW_PAD_R - fitted.meta_w();
             assert!(fitted.columns.is_empty() || name >= NAME_MIN, "{w}: {name}");
         }
     }

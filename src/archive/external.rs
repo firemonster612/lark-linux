@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
@@ -120,7 +121,7 @@ fn configured(format: Format) -> Option<&'static Helper> {
 }
 
 pub(super) fn available(format: Format) -> bool {
-    configured(format).is_some()
+    HELPERS.get().is_none() || configured(format).is_some()
 }
 
 pub(super) fn extract(format: Format, archive: &Path, out: &Output) -> Result<(), Error> {
@@ -478,6 +479,30 @@ fn check_staging(
     Ok(())
 }
 
+/// How often a running helper is checked for a cancel and for free space.
+const TICK: Duration = Duration::from_millis(100);
+
+/// Waits until the process exits, for at most one tick.
+fn wait_for_exit(process: &OwnedFd) {
+    let mut fds = [libc::pollfd {
+        fd: process.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    // SAFETY: `fds` is a valid array of one pollfd.
+    unsafe { libc::poll(fds.as_mut_ptr(), 1, TICK.as_millis() as libc::c_int) };
+}
+
+fn open_process(pid: libc::pid_t) -> io::Result<OwnedFd> {
+    // SAFETY: a plain syscall. A new descriptor is owned here alone.
+    unsafe {
+        match libc::syscall(libc::SYS_pidfd_open, pid, 0) {
+            -1 => Err(io::Error::last_os_error()),
+            fd => Ok(OwnedFd::from_raw_fd(fd as RawFd)),
+        }
+    }
+}
+
 fn helper_exited(pid: libc::pid_t) -> io::Result<bool> {
     loop {
         let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
@@ -561,9 +586,19 @@ pub(super) fn run(
     check_free_space(staging)?;
     let mut child = command.spawn().map_err(failed())?;
     let pid = child.id() as libc::pid_t;
+    let process = match open_process(pid) {
+        Ok(process) => process,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(failed()(error));
+        }
+    };
     let start = Instant::now();
-    // The aggregate ceiling is checked to within one poll interval of writes.
-    // The free-space reserve leaves room for writes between polls.
+    // Walking the output takes longer as it grows, so walks are spaced to take
+    // a fifth of the time at most. The free-space reserve, checked every tick,
+    // leaves room for writes between walks.
+    let mut next_walk = start;
     let watched = loop {
         let exited = match helper_exited(pid) {
             Ok(exited) => exited,
@@ -577,16 +612,18 @@ pub(super) fn run(
                 return Err(Error::Refused("The archive helper timed out.".into()));
             }
             check_free_space(staging)?;
-            if exited {
-                Ok(())
-            } else {
-                check_staging(root, scratch, budget)
+            let walk = Instant::now();
+            if exited || walk < next_walk {
+                return Ok(());
             }
+            let checked = check_staging(root, scratch, budget);
+            next_walk = Instant::now() + walk.elapsed() * 4;
+            checked
         });
         if exited || state.is_err() {
             break state;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        wait_for_exit(&process);
     };
     // WNOWAIT keeps the group leader's PID from being reused before killpg.
     unsafe { libc::killpg(pid, libc::SIGKILL) };

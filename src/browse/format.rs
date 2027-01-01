@@ -1,6 +1,7 @@
 //! Labels for sizes, dates and long names.
 
 use chrono::{DateTime, Local};
+use std::path::Path;
 use std::time::SystemTime;
 
 pub use lark::format::{size, BYTES_PER_KB};
@@ -11,6 +12,14 @@ pub fn items(n: usize) -> String {
     } else {
         format!("{n} items")
     }
+}
+
+/// The last part of `path`, or all of it when it has none, as for "/".
+pub fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
 }
 
 /// "Today, 16:20", "Yesterday, 09:12" or "Dec 3, 2026".

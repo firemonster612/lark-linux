@@ -5,6 +5,7 @@
 //! arguments, which any local user can read in the process list.
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -83,8 +84,6 @@ pub struct Question {
     pub default: String,
     /// Values with their descriptions.
     pub choices: Vec<(String, String)>,
-    /// Only the listed choices are accepted.
-    pub exclusive: bool,
     pub password: bool,
     /// rclone rejected the last answer with this.
     pub error: Option<String>,
@@ -272,7 +271,6 @@ impl Rclone {
     /// listens only on a Unix socket in a new owner-only folder, and returns
     /// the reply's JSON. `job` can cancel it.
     fn rc(&self, path: &str, body: &serde_json::Value, job: &Arc<Job>) -> Result<String, String> {
-        use std::os::unix::net::UnixStream;
         let dir = PrivateDir::new()?;
         let socket = dir.0.join("rc.sock");
         let child = self
@@ -287,7 +285,7 @@ impl Rclone {
         job.hold(child);
         let call = || -> Result<String, String> {
             let started = std::time::Instant::now();
-            let mut stream = loop {
+            let stream = loop {
                 if let Ok(stream) = UnixStream::connect(&socket) {
                     break stream;
                 }
@@ -297,17 +295,7 @@ impl Rclone {
                 }
                 std::thread::sleep(Duration::from_millis(50));
             };
-            let body = body.to_string();
-            let request = format!(
-                "POST /{path} HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            let lost = |_| "rclone's setup helper stopped answering.".to_string();
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
-            stream.write_all(request.as_bytes()).map_err(lost)?;
-            let mut reply = String::new();
-            stream.read_to_string(&mut reply).map_err(lost)?;
-            Ok(reply)
+            post(stream, path, body, Duration::from_secs(120))
         };
         let reply = call();
         if let Some(mut child) = job.child.lock().unwrap().take() {
@@ -317,7 +305,7 @@ impl Rclone {
         if job.cancelled() {
             return Err(CANCELLED.into());
         }
-        rc_reply(&reply?)
+        reply
     }
 
     /// Runs rclone to completion and returns its stdout, or a friendly error
@@ -364,6 +352,28 @@ impl Rclone {
             Err(friendly(&err))
         }
     }
+}
+
+/// Sends one remote-control call to the rclone at the other end of `stream`
+/// and returns the reply's JSON.
+pub fn post(
+    mut stream: UnixStream,
+    path: &str,
+    body: &serde_json::Value,
+    timeout: Duration,
+) -> Result<String, String> {
+    let body = body.to_string();
+    let request = format!(
+        "POST /{path} HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let lost = |_| "rclone stopped answering.".to_string();
+    stream.set_read_timeout(Some(timeout)).map_err(lost)?;
+    stream.set_write_timeout(Some(timeout)).map_err(lost)?;
+    stream.write_all(request.as_bytes()).map_err(lost)?;
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).map_err(lost)?;
+    rc_reply(&reply)
 }
 
 /// A new folder only its owner can open, removed on drop.
@@ -458,7 +468,6 @@ mod tests {
     /// Adds WebDAV accounts with a real rclone, wrapped to log every
     /// argument list, and checks no password reached one. Run with
     /// `LARK_TEST_RCLONE=<rclone> cargo test -- --ignored passwords_stay_off`.
-    #[cfg(unix)]
     #[test]
     #[ignore = "needs rclone"]
     fn passwords_stay_off_the_command_line() {

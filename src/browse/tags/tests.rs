@@ -1,5 +1,5 @@
 use super::*;
-use crate::browse::settings::Settings;
+use crate::browse::settings::{Settings, Synced};
 use std::os::unix::fs::PermissionsExt;
 
 fn scratch() -> Option<(tempfile::TempDir, PathBuf)> {
@@ -26,7 +26,7 @@ fn legacy_settings(prefs: &Path, file: &Path, tag: &str) -> Settings {
 }
 
 fn retry_tags(settings: Settings, prefs: &Path, file: &Path, expected: &[u8]) {
-    settings.save(prefs).unwrap();
+    settings.save(prefs, &mut Synced::default()).unwrap();
     let mut settings = Settings::load(prefs).unwrap().unwrap();
     assert!(settings.migrate_tags().unwrap().error.is_none());
     assert_eq!(raw(file).unwrap(), expected);
@@ -154,7 +154,7 @@ fn pending_removal_skips_a_replacement_file() {
     assert!(failure.is_none());
     let change = changes.pop().unwrap();
     settings.store_tags(change.path, change.tags, change.fallback);
-    settings.save(&prefs).unwrap();
+    settings.save(&prefs, &mut Synced::default()).unwrap();
 
     let original = dir.path().join("original");
     fs::rename(&file, &original).unwrap();
@@ -197,6 +197,25 @@ fn toggle_keeps_tags_from_other_apps() {
     assert!(failure.is_none());
     assert!(changes[0].tags.is_empty());
     assert_eq!(raw(&file).unwrap(), "Été,folder/path,a\\b".as_bytes());
+}
+
+#[test]
+fn toggling_a_mixed_selection_tags_every_file_before_it_untags_any() {
+    let Some((dir, tagged)) = scratch() else {
+        return;
+    };
+    let plain = dir.path().join("plain");
+    fs::write(&plain, b"").unwrap();
+    xattr::set(&tagged, TAG_ATTRIBUTE, b"Work").unwrap();
+    for expected in [BTreeSet::from([Tag::Work]), BTreeSet::new()] {
+        let paths = [&tagged, &plain].map(|path| (path.clone(), Stored::default()));
+        let (changes, failure) = toggle(paths.into(), Tag::Work);
+        assert!(failure.is_none());
+        assert_eq!(changes.len(), 2);
+        for path in [&tagged, &plain] {
+            assert_eq!(read(path).unwrap(), expected);
+        }
+    }
 }
 
 #[test]
@@ -302,7 +321,7 @@ fn migration_keeps_unreadable_legacy_tags_until_they_can_be_merged() {
     for _ in 0..2 {
         assert!(settings.migrate_tags().unwrap().fallback);
         assert!(settings.has_tag(&file, Tag::Work));
-        settings.save(&path).unwrap();
+        settings.save(&path, &mut Synced::default()).unwrap();
         settings = Settings::load(&path).unwrap().unwrap();
     }
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
@@ -335,7 +354,7 @@ fn migration_retry_keeps_a_tag_added_after_an_unobserved_removal() {
     let change = changes.pop().unwrap();
     assert!(change.tags.is_empty());
     settings.store_tags(change.path, change.tags, change.fallback);
-    settings.save(&path).unwrap();
+    settings.save(&path, &mut Synced::default()).unwrap();
 
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
     xattr::set(&file, TAG_ATTRIBUTE, b"Work,Travel").unwrap();
@@ -431,7 +450,7 @@ fn a_failed_migration_path_survives_saving_settings() {
     fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
     let mut settings = Settings::load(&path).unwrap().unwrap();
     assert!(settings.migrate_tags().unwrap().error.is_some());
-    settings.save(&path).unwrap();
+    settings.save(&path, &mut Synced::default()).unwrap();
     xattr::remove(&file, TAG_ATTRIBUTE).unwrap();
 
     let mut settings = Settings::load(&path).unwrap().unwrap();
@@ -456,7 +475,9 @@ fn migration_keeps_cache_and_never_reapplies_after_restart() {
     assert_eq!(raw(&file).unwrap(), "Été,folder/path,a\\b,Ideas".as_bytes());
     assert_eq!(settings.tagged(Tag::Ideas).count(), 1);
 
-    settings.save(&settings_path).unwrap();
+    settings
+        .save(&settings_path, &mut Synced::default())
+        .unwrap();
     let mut settings = Settings::load(&settings_path).unwrap().unwrap();
     let selection = settings.tag_candidates(Tag::Ideas);
     toggle(

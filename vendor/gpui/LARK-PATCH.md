@@ -42,7 +42,8 @@ Lark's tooltip change:
 
 Lark's scrolling changes:
 
-- `src/platform/linux/platform.rs` holds the live Linux scroll settings.
+- `src/platform/linux/platform.rs` holds the live Linux scroll settings,
+  re-exported by `src/platform/linux.rs` and `src/platform.rs`.
   `src/interactive.rs` adds `ContinuousLines` so GPUI converts touchpad
   motion with the same line height as wheel motion and keeps the source distinct.
 - In `src/platform/linux/wayland/client.rs`, ten finger or continuous units
@@ -73,9 +74,38 @@ Lark's idle and startup changes:
   X11 keeps its refresh timer, and `schedule_frame` does nothing there.
 - `src/platform/linux/wayland/client.rs` opens the GPU on a thread while the
   main thread scans fonts.
+- `src/platform/blade/blade_context.rs` keeps the render pipelines for every
+  window in a `PipelineCache` (`blade_renderer.rs`), one set for each surface
+  format, alpha mode and sample count. GPUI compiled all eight again for each
+  window, such as every preview. The cache destroys them with the last window
+  and context that hold it.
+- `blade_renderer.rs` allocates the textures paths are drawn to (`PathTarget`)
+  when a window draws its first path, and again after a resize. At four
+  samples they take 20 bytes per pixel of the window.
+
+Lark's list change:
+
+- `src/elements/uniform_list.rs` measures an item once per frame. GPUI built
+  and laid out item 0 in `request_layout` and again in `prepaint` with the
+  same arguments, and in Icons an item is a whole row of cells.
+
+Lark's test changes:
+
+- `Cargo.toml` drops `util/test-support` from the `test-support` feature, which
+  would build libgit2 for a helper GPUI's own tests use.
+- `src/platform/test/window.rs` reports that a test window has no platform
+  handle instead of panicking. `src/ui/blur.rs` in Lark asks for one.
 
 Lark's X11 fix:
 
 - `src/platform/linux/x11/window.rs` returns the window's XCB handles. GPUI
   left both methods unimplemented, and `src/ui/blur.rs` in Lark asks every
   window for its display handle, so Lark panicked at startup on X11.
+
+Lark's drawing fixes:
+
+- `src/platform/blade/shaders.wgsl` draws a shadow without blur as a solid
+  shape, as `shaders.metal` does. The gaussian divided by zero there, so every
+  hairline and focus ring from `src/ui/surface.rs` was missing on Linux.
+- `src/elements/div.rs` always listens for the release, so a click quicker than
+  a frame no longer leaves its element looking pressed.

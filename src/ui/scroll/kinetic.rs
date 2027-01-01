@@ -148,12 +148,12 @@ impl Kinetic {
         self.phased = false;
     }
 
-    /// Whether the next frames have work: motion, or a lift to detect.
     /// True while a wheel notch eases, rather than a glide or nothing.
     pub(super) fn easing_wheel(&self) -> bool {
         matches!(self.motion, Some(Motion::Wheel { .. }))
     }
 
+    /// Whether the next frames have work: motion, or a lift to detect.
     pub(super) fn busy(&self) -> bool {
         self.motion.is_some() || (!self.phased && !self.samples.is_empty())
     }

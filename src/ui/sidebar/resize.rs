@@ -14,12 +14,20 @@ use crate::ui::browser::Browser;
 struct Resize;
 
 impl Browser {
+    /// Saves the width a released drag of the sidebar's edge or a list
+    /// column's left behind.
+    pub(in crate::ui) fn save_resize(
+        &mut self,
+        _: &MouseUpEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if cx.active_drag_cursor_style() == Some(CursorStyle::ResizeLeftRight) {
+            self.save_settings(cx);
+        }
+    }
+
     pub(super) fn sidebar_edge(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let save = |this: &mut Self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>| {
-            if cx.active_drag_cursor_style() == Some(CursorStyle::ResizeLeftRight) {
-                this.save_settings(cx);
-            }
-        };
         div()
             .id("sidebar-edge")
             .absolute()
@@ -40,7 +48,7 @@ impl Browser {
                     cx.notify();
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(save))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(save))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::save_resize))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::save_resize))
     }
 }

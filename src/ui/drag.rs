@@ -13,8 +13,8 @@
 //! as a folder into itself, still highlights its target and names the reason
 //! beside the cursor.
 
-use std::any::Any;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -36,6 +36,8 @@ pub(super) struct DraggedFiles {
     tray: bool,
     /// Filled when the drag starts.
     paths: RefCell<Vec<PathBuf>>,
+    /// What `paths` mean for a drop, which every target asks in every frame.
+    load: RefCell<Load>,
     /// The folders among `paths`, which Favorites can pin.
     folders: RefCell<Vec<PathBuf>>,
     /// The target under the cursor, shared with the label.
@@ -67,7 +69,7 @@ impl DraggedFiles {
     }
 
     fn can_send(&self) -> Result<(), &'static str> {
-        if self.tray || from_trash(&self.paths.borrow()) {
+        if self.tray || self.load.borrow().from_trash {
             return Err("Send files from their folder");
         }
         if !self.folders.borrow().is_empty() {
@@ -127,7 +129,8 @@ struct DragLabel {
 struct LabelColors {
     ink: Hsla,
     paper: Hsla,
-    blocked: Hsla,
+    /// The fill and text of a refused drop.
+    blocked: (Hsla, Hsla),
 }
 
 impl DragLabel {
@@ -154,10 +157,9 @@ impl Render for DragLabel {
         let hover = self.hover.borrow();
         let hover = hover.as_ref().filter(|h| h.at == window.mouse_position());
         let c = self.colors;
-        // The selection's name chip: ink, or the error color where the
-        // drop is refused.
+        // Ink, as the selection is, or red where the drop is refused.
         let (bg, fg) = match hover.map(|h| h.verdict) {
-            Some(Verdict::Blocked(_)) => (c.blocked, gpui::white()),
+            Some(Verdict::Blocked(_)) => c.blocked,
             _ => (c.ink, c.paper),
         };
         div()
@@ -166,9 +168,9 @@ impl Render for DragLabel {
             .child(
                 div()
                     .max_w(px(320.))
-                    .px(px(6.))
-                    .py(px(2.))
-                    .rounded(px(4.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(5.))
                     .bg(bg)
                     .text_color(fg)
                     .text_size(px(12.5))
@@ -202,7 +204,7 @@ impl Browser {
         let colors = LabelColors {
             ink: self.theme.fg,
             paper: self.theme.window_bg,
-            blocked: self.theme.error,
+            blocked: self.theme.danger(),
         };
         let files = DraggedFiles {
             tray: grabbed.is_none(),
@@ -219,8 +221,10 @@ impl Browser {
                 .map(|e| (e.is_dir.then(|| e.path.clone()), e.path))
                 .unzip();
             let what = actions::what(&paths);
-            let copy_only = from_trash(&paths);
-            *dragged.paths.borrow_mut() = paths;
+            let load = Load::new(&paths);
+            let copy_only = load.from_trash;
+            dragged.load.replace(load);
+            dragged.paths.replace(paths);
             *dragged.folders.borrow_mut() = folders.into_iter().flatten().collect();
             dragged.hover.replace(None);
             let hover = dragged.hover.clone();
@@ -241,7 +245,7 @@ impl Browser {
             if dragged.tray {
                 return style;
             }
-            let verdict = if from_trash(&dragged.paths.borrow()) {
+            let verdict = if dragged.load.borrow().from_trash {
                 Verdict::Blocked("Put items back before holding them")
             } else {
                 Verdict::Hold
@@ -300,12 +304,19 @@ impl Browser {
         target
             .can_drop(move |dragged, window, _| {
                 let cut = wants_move(window.modifiers());
-                with_paths(dragged, |paths| verdict(&check, paths, cut).is_some())
+                let verdict = if let Some(d) = dragged.downcast_ref::<DraggedFiles>() {
+                    verdict(&check, &*d.load.borrow(), cut)
+                } else if let Some(d) = dragged.downcast_ref::<ExternalPaths>() {
+                    verdict(&check, d.paths(), cut)
+                } else {
+                    None
+                };
+                verdict.is_some()
             })
             .drag_over::<DraggedFiles>(move |style, dragged, window, _| {
                 let found = verdict(
                     &dest,
-                    &dragged.paths.borrow(),
+                    &*dragged.load.borrow(),
                     wants_move(window.modifiers()),
                 );
                 if let Some(verdict) = found {
@@ -333,7 +344,7 @@ impl Browser {
                     if dragged.tray {
                         let cut = wants_move(window.modifiers());
                         if matches!(
-                            verdict(&internal, &paths, cut),
+                            verdict(&internal, &*dragged.load.borrow(), cut),
                             Some(Verdict::Copy | Verdict::Move | Verdict::Trash)
                         ) {
                             this.drop_tray(internal.clone(), cut, window, cx);
@@ -401,7 +412,7 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let cut = match verdict(&dest, &paths, wants_move(window.modifiers())) {
+        let cut = match verdict(&dest, paths.as_slice(), wants_move(window.modifiers())) {
             Some(Verdict::Copy) => false,
             Some(Verdict::Move) => true,
             Some(Verdict::Trash) => return self.trash_paths(paths, cx),
@@ -426,44 +437,88 @@ fn wants_move(m: Modifiers) -> bool {
     m.shift && !m.control && !m.platform
 }
 
-/// True when any path sits in a Trash, where only Put Back may move it out.
+/// True when any path sits in a Trash, where only Put back may move it out.
 fn from_trash(paths: &[PathBuf]) -> bool {
     paths.iter().any(|p| trash_spot(p) != TrashSpot::Outside)
 }
 
-/// Runs `f` on the paths of a drag this module handles, or gives false.
-fn with_paths(dragged: &dyn Any, f: impl FnOnce(&[PathBuf]) -> bool) -> bool {
-    if let Some(d) = dragged.downcast_ref::<DraggedFiles>() {
-        f(&d.paths.borrow())
-    } else if let Some(d) = dragged.downcast_ref::<ExternalPaths>() {
-        f(d.paths())
-    } else {
-        false
+/// What `verdict` asks about the dragged items.
+trait Items {
+    /// Whether every item already sits in `dir`. True for no items.
+    fn all_in(&self, dir: &Path) -> bool;
+    /// Whether `dest` is one of the items or inside one.
+    fn hold(&self, dest: &Path) -> bool;
+    fn trashed(&self) -> bool;
+}
+
+impl Items for [PathBuf] {
+    fn all_in(&self, dir: &Path) -> bool {
+        self.iter().all(|p| p.parent() == Some(dir))
+    }
+
+    fn hold(&self, dest: &Path) -> bool {
+        self.iter().any(|p| dest.starts_with(p))
+    }
+
+    fn trashed(&self) -> bool {
+        from_trash(self)
     }
 }
 
-/// What dropping `paths` into `dest` would do, or `None` when `dest` is not a
+/// The same answers, worked out when Lark's own drag starts, so they don't
+/// take longer for a larger selection.
+#[derive(Default)]
+struct Load {
+    paths: HashSet<PathBuf>,
+    /// The folder every item sits in, if they share one.
+    parent: Option<PathBuf>,
+    from_trash: bool,
+}
+
+impl Load {
+    fn new(paths: &[PathBuf]) -> Self {
+        let parent = paths.first().and_then(|p| p.parent());
+        Load {
+            paths: paths.iter().cloned().collect(),
+            parent: parent
+                .filter(|dir| paths.all_in(dir))
+                .map(Path::to_path_buf),
+            from_trash: from_trash(paths),
+        }
+    }
+}
+
+impl Items for Load {
+    fn all_in(&self, dir: &Path) -> bool {
+        self.paths.is_empty() || self.parent.as_deref() == Some(dir)
+    }
+
+    fn hold(&self, dest: &Path) -> bool {
+        dest.ancestors().any(|dir| self.paths.contains(dir))
+    }
+
+    fn trashed(&self) -> bool {
+        self.from_trash
+    }
+}
+
+/// What dropping `items` into `dest` would do, or `None` when `dest` is not a
 /// target for them because they already sit there. Path math only, since it
 /// runs while painting. `ops::transfer_tracked` still refuses a folder dropped into its
 /// own descendant through a symlink.
-fn verdict(dest: &Path, paths: &[PathBuf], cut: bool) -> Option<Verdict> {
-    if paths.is_empty() || paths.iter().all(|p| p.parent() == Some(dest)) {
+fn verdict(dest: &Path, items: &(impl Items + ?Sized), cut: bool) -> Option<Verdict> {
+    if items.all_in(dest) {
         return None;
     }
-    if dest == super::browser::trash_files()
-        && !from_trash(paths)
-        && !paths.iter().any(|p| dest.starts_with(p))
-    {
+    let held = items.hold(dest);
+    if dest == super::browser::trash_files() && !items.trashed() && !held {
         return Some(Verdict::Trash);
     }
-    if paths.iter().any(|p| dest.starts_with(p))
-        || trash_spot(dest) != TrashSpot::Outside
-        || tagged::is_virtual(dest)
-    {
+    if held || trash_spot(dest) != TrashSpot::Outside || tagged::is_virtual(dest) {
         return Some(Verdict::Blocked("Can't drop here"));
     }
-    if cut && from_trash(paths) {
-        return Some(Verdict::Blocked("Use Put Back in Trash"));
+    if cut && items.trashed() {
+        return Some(Verdict::Blocked("Use Put back in Trash"));
     }
     Some(if cut { Verdict::Move } else { Verdict::Copy })
 }
@@ -488,6 +543,38 @@ mod tests {
     }
 
     const CANT: Option<Verdict> = Some(Verdict::Blocked("Can't drop here"));
+
+    /// The verdict for `paths`, which Lark's own drags and those of other
+    /// apps work out differently and have to agree on.
+    fn verdict(dest: &Path, paths: &[PathBuf], cut: bool) -> Option<Verdict> {
+        let plain = super::verdict(dest, paths, cut);
+        let own = super::verdict(dest, &Load::new(paths), cut);
+        assert_eq!(own, plain, "{paths:?} into {dest:?}, cut: {cut}");
+        plain
+    }
+
+    #[test]
+    fn own_drags_and_other_apps_get_the_same_verdicts() {
+        let trash = super::super::browser::trash_files();
+        let trashed = trash.join("old");
+        let places = ["/", "/a", "/a/x", "/a/x/deep", "/a/xy", "/b/x", "/b"]
+            .map(PathBuf::from)
+            .into_iter()
+            .chain([trash, trashed.clone(), trashed.join("deep")])
+            .chain([tagged::location(crate::browse::settings::Tag::ALL[0])])
+            .collect::<Vec<_>>();
+        for dest in &places {
+            for cut in [false, true] {
+                verdict(dest, &[], cut);
+                for one in &places {
+                    verdict(dest, std::slice::from_ref(one), cut);
+                    for other in &places {
+                        verdict(dest, &[one.clone(), other.clone()], cut);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn copies_by_default_and_moves_with_shift_unless_ctrl_is_held() {
@@ -528,7 +615,7 @@ mod tests {
         assert_eq!(verdict(dest, &trashed, false), Some(Verdict::Copy));
         assert_eq!(
             verdict(dest, &trashed, true),
-            Some(Verdict::Blocked("Use Put Back in Trash"))
+            Some(Verdict::Blocked("Use Put back in Trash"))
         );
     }
 }

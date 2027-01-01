@@ -22,8 +22,8 @@ use super::{Browser, Clip, NOTHING_TO_PASTE};
 
 const URI_LIST: &str = "text/uri-list";
 const TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_BYTES: usize = 1 << 20;
-const MAX_PATHS: usize = 10_000;
+/// Room for hundreds of thousands of files. It only stops an endless list.
+const MAX_BYTES: usize = 64 << 20;
 
 /// What the system clipboard held when Paste read it.
 #[derive(Debug, PartialEq)]
@@ -92,7 +92,6 @@ impl Browser {
             return;
         }
         let epoch = self.ops.clip_epoch;
-        self.ops.can_paste_system = false;
         self.run(
             probe,
             move |this, probe, cx| {
@@ -168,7 +167,7 @@ impl Browser {
     /// Drops Lark's clip after another app took the system clipboard, so a
     /// stale cut can't move anything later.
     fn forget_clip(&mut self) {
-        self.ops.clip = None;
+        self.ops.set_clip(None);
         self.ops.clip_sources = None;
         self.ops.owned = None;
     }
@@ -307,7 +306,7 @@ fn parse(list: &[u8]) -> Option<Vec<PathBuf>> {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(file_path)
         .collect::<Option<Vec<_>>>()?;
-    (!paths.is_empty() && paths.len() <= MAX_PATHS).then_some(paths)
+    (!paths.is_empty()).then_some(paths)
 }
 
 fn file_path(uri: &str) -> Option<PathBuf> {
@@ -354,6 +353,22 @@ mod tests {
         assert_eq!(parse(&encoded), Some(list));
         let other_app = b"# copied\r\nfile://localhost/a/b\nFILE:///c\n";
         assert_eq!(parse(other_app), Some(paths(&["/a/b", "/c"])));
+    }
+
+    #[test]
+    fn a_large_selection_comes_back_from_a_helper_whole() {
+        let list: Vec<PathBuf> = (0..12_000)
+            .map(|i| PathBuf::from(format!("/home/u/Été à la mer (côte d'azur)/photo {i}.jpg")))
+            .collect();
+        let published = encode(&list, 1);
+        let held = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(held.path(), &published).unwrap();
+        let read = run_bounded("cat", &[held.path().to_str().unwrap()], None, TIMEOUT).unwrap();
+        assert_eq!(
+            choose(Some(&published), Probe::uri_list(read.clone())),
+            Source::Internal
+        );
+        assert_eq!(parse(&read), Some(list));
     }
 
     #[test]

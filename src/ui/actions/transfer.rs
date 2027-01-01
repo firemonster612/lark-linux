@@ -1,6 +1,7 @@
 //! Copy and move through the queue: from the clipboard, a drop or the tray,
 //! and what a finished transfer leaves for undo, the clipboard and the panes.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use gpui::Context;
@@ -12,7 +13,7 @@ use crate::ui::panes::PaneId;
 
 use super::folder_move::{self, PendingTransfer};
 use super::queue::Transfer;
-use super::{failure_text, folder_name, selection_roots, touched, what, Again, Clip};
+use super::{failure_text, selection_roots, touched, what, Again, Clip};
 
 /// Only reveal a result if the receiving pane still shows the same selection.
 struct Destination {
@@ -119,11 +120,11 @@ impl Browser {
             first: clip
                 .paths
                 .first()
-                .map(|p| folder_name(p))
+                .map(|p| format::file_name(p))
                 .unwrap_or_default(),
             dest: dest.clone(),
             resolved_dest: None,
-            undoable: true,
+            action: Some(action(clip.cut)),
         };
         let (sources, cut, to) = (clip.paths.clone(), clip.cut, dest.clone());
         let capture = (cut && expected.is_none()).then(|| Capture::start(sources.clone()));
@@ -186,18 +187,19 @@ impl Browser {
             ..
         } = &pending;
         // Items that failed without a copy, or that a cancel skipped, can go again.
-        let retrying: Vec<_> = batch
-            .failed
-            .iter()
-            .filter(|f| f.copy.is_none() && !f.changed)
-            .map(|f| &f.source)
-            .chain(&batch.skipped)
-            .collect();
+        let retrying = with_ancestors(
+            batch
+                .failed
+                .iter()
+                .filter(|f| f.copy.is_none() && !f.changed)
+                .map(|f| &f.source)
+                .chain(&batch.skipped),
+        );
         let again: Vec<PathBuf> = clip
             .paths
             .iter()
             .filter(|root| expected.as_ref().is_none_or(|sources| sources.knows(root)))
-            .filter(|root| retrying.iter().any(|path| path.starts_with(root)))
+            .filter(|root| retrying.contains(root.as_path()))
             .cloned()
             .collect();
         if let Some(sources) = &mut expected {
@@ -212,11 +214,22 @@ impl Browser {
                 .is_some_and(|c| c.cut && c.paths == clip.paths);
         if clip.cut && current {
             self.ops.clip_sources = expected.clone();
-            self.ops.clip = (!again.is_empty()).then(|| Clip {
+            self.ops.set_clip((!again.is_empty()).then(|| Clip {
                 paths: again.clone(),
                 cut: true,
-            });
+            }));
         }
+        // A folder put into itself stays cut, but can only go somewhere else.
+        let hopeless: HashSet<&PathBuf> = batch
+            .failed
+            .iter()
+            .filter(|f| f.into_itself)
+            .map(|f| &f.source)
+            .collect();
+        let again: Vec<PathBuf> = again
+            .into_iter()
+            .filter(|root| !hopeless.contains(root))
+            .collect();
         let displaced_count = batch.displaced.len();
         let undo_touches: Vec<_> = batch
             .displaced
@@ -239,8 +252,7 @@ impl Browser {
             .chain(created.into_iter().map(Change::TrashMerged))
             .collect();
         let can_undo = !changes.is_empty();
-        self.ops
-            .push_undo(order, if clip.cut { "Move" } else { "Copy" }, changes);
+        self.ops.push_undo(order, action(clip.cut), changes);
         let (verb, past) = if clip.cut {
             ("move", "moved")
         } else {
@@ -254,7 +266,10 @@ impl Browser {
                 format!("{} cancelled. No files changed.", capitalize(verb))
             } else {
                 let n = batch.done.len();
-                format!("Stopped. {n} of {total} {past} to {}.", folder_name(dest))
+                format!(
+                    "Stopped. {n} of {total} {past} to {}.",
+                    format::file_name(dest)
+                )
             };
             Some((stopped, "Restart"))
         } else {
@@ -283,7 +298,7 @@ impl Browser {
                         "{} {} to {}",
                         capitalize(past),
                         what(&sources),
-                        folder_name(dest)
+                        format::file_name(dest)
                     ));
                 }
                 if renamed {
@@ -293,7 +308,7 @@ impl Browser {
                     text.push(format!(
                         "Skipped {} already in {}",
                         what(&batch.existing),
-                        folder_name(dest)
+                        format::file_name(dest)
                     ));
                 }
                 let on_drive = self.drive_for(&drive_path).is_some();
@@ -365,6 +380,29 @@ impl Browser {
     }
 }
 
+/// `paths` and every folder above them.
+fn with_ancestors<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> HashSet<&'a Path> {
+    let mut found = HashSet::new();
+    for path in paths {
+        for part in path.ancestors() {
+            // Everything above a known path is known too.
+            if !found.insert(part) {
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// What undo calls a transfer.
+fn action(cut: bool) -> &'static str {
+    if cut {
+        "Move"
+    } else {
+        "Copy"
+    }
+}
+
 fn capitalize(word: &str) -> String {
     let mut chars = word.chars();
     chars
@@ -375,8 +413,52 @@ fn capitalize(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_window;
     use lark::ops::{self, Conflict};
     use std::sync::Arc;
+
+    #[test]
+    fn a_folder_put_into_itself_stays_cut_and_offers_no_retry() {
+        if !test_window::alone(
+            "ui::actions::transfer::tests::a_folder_put_into_itself_stays_cut_and_offers_no_retry",
+        ) {
+            return;
+        }
+        let dir = test_window::folder(&[]);
+        let inner = dir.join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        let mut app = gpui::TestAppContext::single();
+        let (browser, window) = test_window::open(&mut app, dir);
+        window.simulate_keystrokes("end ctrl-x enter");
+        window.run_until_parked();
+        window.simulate_keystrokes("ctrl-v");
+        window.run_until_parked();
+        browser.read_with(window, |browser, _| {
+            assert_eq!(
+                browser.notice.as_ref().map(|n| n.text()),
+                Some("Can't move “inner” into itself. Choose a different folder.")
+            );
+            assert!(browser.ops.failed.is_empty());
+            assert!(browser.ops.is_cut(&inner), "still there to paste elsewhere");
+        });
+        assert!(inner.is_dir());
+    }
+
+    #[test]
+    fn a_root_goes_again_when_anything_inside_it_has_to() {
+        let left = ["/a/b/c/d", "/a/b/c/e", "/x/y"].map(PathBuf::from);
+        let found = with_ancestors(left.iter());
+        for (root, again) in [
+            ("/a/b", true),
+            ("/a/b/c", true),
+            ("/x/y", true),
+            ("/a/bc", false),
+            ("/x/y/z", false),
+            ("/a/b/c/f", false),
+        ] {
+            assert_eq!(found.contains(Path::new(root)), again, "{root}");
+        }
+    }
 
     #[test]
     fn queued_move_keeps_items_replaced_while_waiting_or_at_the_name_prompt() {

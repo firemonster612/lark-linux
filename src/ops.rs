@@ -15,7 +15,7 @@ mod transfer;
 mod trash;
 mod usage;
 
-pub use control::{Conflict, ConflictOptions, Control, Taken};
+pub use control::{Conflict, ConflictOptions, Control};
 pub use creation::{create_file, create_link, new_folder, templates};
 pub use drives::{drives, eject, mount, Drive};
 pub use history::{change_mode, replay, replay_tracked, Change, Replay};
@@ -25,7 +25,8 @@ pub use placed::{Placed, Restored};
 pub use rewrite::{with_rewrite_backups, Rewrite};
 pub use transfer::transfer_tracked;
 pub use trash::{
-    delete_permanently, restore, trash_dir, trash_items, trash_tracked, DeleteSnapshot,
+    delete_permanently, restore, trash_dir, trash_items, trash_tracked, unescape_mount_field,
+    DeleteSnapshot,
 };
 pub use usage::{measure_folder, usage_report, FolderSize, UsageRow};
 
@@ -66,24 +67,32 @@ pub struct Failure {
     pub copy: Option<PathBuf>,
     /// The original item could no longer be verified.
     pub changed: bool,
+    /// The folder would have gone into itself, as it would on every retry.
+    pub into_itself: bool,
 }
 
-impl Batch {
-    fn fail(&mut self, source: &Path, error: String) {
-        self.failed.push(Failure {
+impl Failure {
+    pub fn new(source: &Path, error: String) -> Self {
+        Self {
             source: source.to_owned(),
             error,
             copy: None,
             changed: false,
-        });
+            into_itself: false,
+        }
+    }
+}
+
+impl Batch {
+    fn fail(&mut self, source: &Path, error: String) {
+        self.failed.push(Failure::new(source, error));
     }
 
     fn reject(&mut self, source: &Path) {
+        let error = format!("{} changed or is gone, so it stays", source.display());
         self.failed.push(Failure {
-            source: source.to_owned(),
-            error: format!("{} changed or is gone, so it stays", source.display()),
-            copy: None,
             changed: true,
+            ..Failure::new(source, error)
         });
     }
 }
@@ -176,7 +185,7 @@ pub fn rename(path: &Path, name: &str) -> Result<PathBuf, String> {
 // Naming
 
 /// Calls `create` with "name", "name (1)", ... until one is not taken.
-fn create_unique<T>(
+pub(crate) fn create_unique<T>(
     dir: &Path,
     name: &OsStr,
     is_dir: bool,
